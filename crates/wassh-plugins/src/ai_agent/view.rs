@@ -3249,7 +3249,24 @@ the commands. Callable now:",
 
     /// Draw the list of earlier chats, newest first, and open the one the user picks.
     fn chat_list(&mut self, ui: &mut Ui, palette: &wassh_core::Palette, muted: egui::Color32) {
-        if self.chats.is_empty() {
+        // The chat the pane is in has not been filed yet — it only is when it is left — so the
+        // list would otherwise be missing the newest chat of all until the user went into
+        // another one. It is drawn as the first row, and opening it simply goes back.
+        let title = self.title();
+        let live = (!self.agent.turns.is_empty()).then(|| ChatSummary {
+            title: &title,
+            turns: self.agent.turns.len(),
+            model: &self.model,
+            cwd: &self.agent.cwd,
+            subagents: &self.agent.subagents,
+            spent: !self.agent.usage.calls.is_empty()
+                || self
+                    .agent
+                    .subagents
+                    .iter()
+                    .any(|sub| !sub.agent.usage.calls.is_empty()),
+        });
+        if self.chats.is_empty() && live.is_none() {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(CHAT_LIST_EMPTY)
@@ -3264,15 +3281,21 @@ the commands. Callable now:",
         let mut open_subagent = None;
         let mut open_stats = None;
         let mut toggled = None;
+        let mut live_reply = ChatRowReply::default();
+        let live_created = self.created;
         egui::ScrollArea::vertical()
             .id_salt("ai-chats")
             .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(live) = &live {
+                    let expanded = self.expanded_chats.contains(&live_created);
+                    live_reply = chat_row(ui, palette, live, expanded);
+                }
                 for index in chat_order(&self.chats) {
                     let chat = &self.chats[index];
                     let expanded = self.expanded_chats.contains(&chat.created);
-                    let row = chat_row(ui, palette, chat, expanded);
+                    let row = chat_row(ui, palette, &chat.summary(), expanded);
                     if row.open {
                         open = Some(index);
                     }
@@ -3287,6 +3310,7 @@ the commands. Callable now:",
                     }
                 }
             });
+        let toggled = toggled.or((live_reply.toggle && live.is_some()).then_some(live_created));
         if let Some(created) = toggled
             && !self.expanded_chats.remove(&created)
         {
@@ -3294,14 +3318,22 @@ the commands. Callable now:",
         }
         if let Some(index) = open_stats {
             self.view = ChatView::Stats(Some(index));
+        } else if live_reply.stats {
+            self.view = ChatView::Stats(None);
         } else if let Some((index, subagent)) = open_subagent {
             // Opening the parent puts its sub-agents back in the pane, in the same order.
             self.open_chat(index);
             if subagent < self.agent.subagents.len() {
                 self.view = ChatView::Subagent(subagent);
             }
+        } else if let Some(position) = live_reply.subagent {
+            if position < self.agent.subagents.len() {
+                self.view = ChatView::Subagent(position);
+            }
         } else if let Some(index) = open {
             self.open_chat(index);
+        } else if live_reply.open {
+            self.view = ChatView::Chat;
         }
     }
 
@@ -3383,6 +3415,40 @@ fn back_button(ui: &mut Ui, palette: &Palette) -> bool {
     response.clicked()
 }
 
+/// What one row of the chat list shows.
+///
+/// The list draws the chat the pane is in as well as the filed ones, so the row takes what
+/// both can answer rather than a [`StoredChat`] the open chat does not have.
+struct ChatSummary<'a> {
+    /// Its title.
+    title: &'a str,
+    /// How many turns it holds.
+    turns: usize,
+    /// The model it used.
+    model: &'a str,
+    /// The directory it ended in.
+    cwd: &'a str,
+    /// Sub-agents it started.
+    subagents: &'a [Subagent],
+    /// Whether anything was spent on it, which is what the numbers card needs.
+    spent: bool,
+}
+
+impl StoredChat {
+    /// The row a filed chat shows.
+    fn summary(&self) -> ChatSummary<'_> {
+        ChatSummary {
+            title: &self.title,
+            turns: self.turns.len(),
+            model: &self.model,
+            cwd: &self.cwd,
+            subagents: &self.subagents,
+            spent: !self.usage.calls.is_empty()
+                || self.subagents.iter().any(|sub| !sub.agent.usage.calls.is_empty()),
+        }
+    }
+}
+
 /// One loaded scope, as a small quiet tag beside the composer.
 ///
 /// Neutral rather than accent-filled: a loaded scope is context the conversation carries,
@@ -3444,7 +3510,12 @@ struct ChatRowReply {
 ///
 /// A chat with sub-agents says how many there are in one clickable line instead of listing
 /// them: the list stays one card per conversation until the user asks to look inside.
-fn chat_row(ui: &mut Ui, palette: &Palette, chat: &StoredChat, expanded: bool) -> ChatRowReply {
+fn chat_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    chat: &ChatSummary<'_>,
+    expanded: bool,
+) -> ChatRowReply {
     let mut reply = ChatRowReply::default();
     let mut note_rect = None;
     let mut stats_rect = None;
@@ -3459,16 +3530,14 @@ fn chat_row(ui: &mut Ui, palette: &Palette, chat: &StoredChat, expanded: bool) -
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(&chat.title)
+                        egui::RichText::new(chat.title)
                             .size(CHAT_TITLE_TEXT_SIZE)
                             .strong()
                             .color(to_color32(palette.text)),
                     );
                     // A chat's numbers are one click away, on every chat that has any: a
                     // card is a place to look from, not only one to open.
-                    let spent = !chat.usage.calls.is_empty()
-                        || chat.subagents.iter().any(|sub| !sub.agent.usage.calls.is_empty());
-                    if !spent {
+                    if !chat.spent {
                         return;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3483,16 +3552,16 @@ fn chat_row(ui: &mut Ui, palette: &Palette, chat: &StoredChat, expanded: bool) -
                     });
                 });
                 ui.add_space(4.0);
-                let turns = chat.turns.len();
+                let turns = chat.turns;
                 let model = if chat.model.trim().is_empty() {
                     "No model"
                 } else {
-                    chat.model.as_str()
+                    chat.model
                 };
                 let cwd = if chat.cwd.trim().is_empty() {
                     "/"
                 } else {
-                    chat.cwd.as_str()
+                    chat.cwd
                 };
                 ui.label(
                     egui::RichText::new(format!(
@@ -9611,6 +9680,155 @@ mod tests {
         assert_eq!(plugin.agent.turns.len(), 1);
         assert_eq!(plugin.agent.history.len(), 1);
         assert!(plugin.chats.is_empty(), "the empty chat is not kept");
+    }
+
+    #[test]
+    fn a_reply_then_back_still_lists_the_chat() {
+        const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                            data: [DONE]\n\n";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, _requests) = provider(CHAT, MODELS);
+        let mut settings: serde_json::Map<String, Value> = [(
+            PROVIDERS_KEY.to_owned(),
+            json!([{ "id": "local", "name": "Local", "protocol": "openai",
+                     "baseUrl": base_url, "models": ["test-model"] }]),
+        )]
+        .into_iter()
+        .collect();
+        let mut plugin = AiAgent::default();
+        let ctx = egui::Context::default();
+        // The composer settles its height on the first frame; the prompt it paints is what
+        // takes the keyboard.
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let hint = rows
+            .iter()
+            .find(|(_, _, text)| text == "Ask the agent…")
+            .cloned()
+            .expect("the composer has a hint");
+        frame(&mut plugin, &mut settings, &ctx, click(hint));
+        plugin.draft = "hello".to_owned();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (plugin.agent.busy() || plugin.agent.needs_reply) && std::time::Instant::now() < deadline
+        {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!plugin.agent.turns.is_empty(), "the message was never sent");
+        for _ in 0..3 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        let before = plugin.chats.len();
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::List, "back leaves the chat");
+        assert_eq!(plugin.chats.len(), before + 1, "the open chat was filed");
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter().any(|(_, _, text)| text == CHAT_LIST_HEADING),
+            "the list is not shown: {rows:?}"
+        );
+        assert_eq!(
+            plugin.chats.len(),
+            before + 1,
+            "the filed chat is dropped by the list frame"
+        );
+    }
+
+    #[test]
+    fn the_list_shows_the_chat_that_is_still_open() {
+        // A run in flight keeps the open chat from being filed — leaving it must still show
+        // it, or the newest chat of all would be missing from the list.
+        let (mut plugin, worker) = busy_pane();
+        plugin.generated_title = Some("Open digest".to_owned());
+        plugin.created = 20;
+        plugin.chats.push(StoredChat {
+            title: "Filed digest".to_owned(),
+            created: 10,
+            title_prompt: None,
+            title_job: None,
+            turns: vec![Turn::User {
+                text: "older question".to_owned(),
+                meta: UserMeta::default(),
+            }],
+            history: Vec::new(),
+            subagents: Vec::new(),
+            cwd: "/srv".to_owned(),
+            model: "test-model".to_owned(),
+            provider: "local".to_owned(),
+            compacted: Vec::new(),
+            loaded: Loaded::default(),
+            plan: false,
+            usage: Default::default(),
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::List, "back leaves the chat");
+        assert_eq!(plugin.chats.len(), 1, "the run kept the open chat open");
+        assert_eq!(plugin.agent.turns.len(), 2, "the open chat is untouched");
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let live = rows
+            .iter()
+            .find(|(_, _, text)| text == "Open digest")
+            .cloned()
+            .unwrap_or_else(|| panic!("the open chat is not listed: {rows:?}"));
+        assert!(
+            rows.iter().any(|(_, _, text)| text == "Filed digest"),
+            "the filed chat left the list: {rows:?}"
+        );
+        // The open chat is the first row: it is the newest one.
+        let filed = rows
+            .iter()
+            .find(|(_, _, text)| text == "Filed digest")
+            .cloned()
+            .expect("the filed chat");
+        assert!(live.0 < filed.0, "the open chat is not at the top: {rows:?}");
+
+        // Opening it goes back into the conversation rather than filing a copy of it.
+        frame(&mut plugin, &mut settings, &ctx, click(live));
+        assert_eq!(plugin.view, ChatView::Chat, "the row opens the open chat");
+        assert_eq!(plugin.chats.len(), 1, "no copy was filed");
+        assert_eq!(plugin.agent.turns.len(), 2, "the conversation is still here");
+        drop(worker);
+    }
+
+    #[test]
+    fn going_back_lists_the_chat_that_was_open() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.turns.push(Turn::User {
+            text: "first question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        plugin.agent.turns.push(Turn::Assistant {
+            text: "an answer".to_owned(),
+            stopped: false,
+        });
+        plugin.generated_title = Some("First digest".to_owned());
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::List, "back leaves the chat");
+        assert_eq!(plugin.chats.len(), 1, "the open chat was filed");
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter().any(|(_, _, text)| text == "First digest"),
+            "the chat that was open is not listed: {rows:?}"
+        );
     }
 
     #[test]

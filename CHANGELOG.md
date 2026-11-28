@@ -64,6 +64,11 @@
 
 ### Fixed
 
+- The chat list shows the chat the pane is in. It used to draw only the chats that had been
+  filed, and a chat is filed when it is left — so a chat still open, or one whose run kept it
+  from being filed, was missing from the list until the user opened another chat and came back.
+  The open chat is now the first row, being the newest, and opening it simply returns to the
+  conversation instead of filing a copy.
 - **Check updates** works for a container whose image `docker ps` only knows by id. That happens
   once the name no longer resolves to the image the container runs — its tag has moved to a newer
   image — and pulling the id is refused by the daemon: the "pull access denied for sha256:…" that
