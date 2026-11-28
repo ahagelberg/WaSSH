@@ -540,6 +540,23 @@ pub fn pull_command(socket: &str, reference: &str) -> String {
     )
 }
 
+/// Whether `reference` names something a registry could be asked for.
+///
+/// `docker ps` prints an image's id — `sha256:<hex>` — for a container whose image carries no
+/// repository name: built locally, since untagged, or created from an id. An id is not a
+/// registry reference, so pulling one is refused by the daemon ("pull access denied for
+/// sha256:…") and there is nothing to check.
+pub fn is_pullable(reference: &str) -> bool {
+    let reference = reference.trim();
+    !reference.is_empty() && reference != "<none>" && !is_image_id(reference)
+}
+
+/// Whether `text` is an image id and nothing else, with or without its `sha256:` prefix.
+fn is_image_id(text: &str) -> bool {
+    let id = text.strip_prefix("sha256:").unwrap_or(text);
+    id.len() >= 12 && id.chars().all(|character| character.is_ascii_hexdigit())
+}
+
 /// Remove an image.
 pub fn remove_image_command(socket: &str, id: &str, force: bool) -> Option<String> {
     is_safe_name(id).then(|| {
@@ -1373,6 +1390,28 @@ mod tests {
             Some("docker update --restart no 'abc123'")
         );
         assert!(autostart_command(DEFAULT_SOCKET, "two words", Autostart::Always).is_none());
+    }
+
+    #[test]
+    fn only_a_reference_a_registry_knows_is_pulled() {
+        for reference in [
+            "nginx:latest",
+            "nginx",
+            "quay.io/nginx/nginx-unprivileged:latest",
+            "nginx@sha256:9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa",
+        ] {
+            assert!(is_pullable(reference), "{reference}");
+        }
+        // What `docker ps` prints for a container whose image has no name: an id.
+        for reference in [
+            "sha256:9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa",
+            "9f2c1b7d9e01",
+            "<none>",
+            "",
+            "  ",
+        ] {
+            assert!(!is_pullable(reference), "{reference}");
+        }
     }
 
     #[test]

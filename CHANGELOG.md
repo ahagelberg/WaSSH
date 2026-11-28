@@ -64,6 +64,13 @@
 
 ### Fixed
 
+- **Check updates** no longer fails on a container whose image has no repository name. `docker ps`
+  prints an id (`sha256:…`) where a name would be for an image that was built locally, created
+  from an id, or has since been untagged; pulling an id is refused by the daemon, which is the
+  "pull access denied for sha256:…" that stopped the whole check. Those containers are named in
+  the notice instead, every other image is still checked, and one image the registry refuses no
+  longer abandons the rest of the queue. Updating such a container is refused up front, with its
+  name, rather than by a registry error after the pull.
 - A container with a newer image now offers **Update** where its own details are, instead of
   only in its right-click menu and the **Update all** button in the header. The button appears
   on the card that is marked as having an update, sits beside **Open shell**, and stays disabled
