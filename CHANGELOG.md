@@ -64,6 +64,13 @@
 
 ### Fixed
 
+- A chat is named by its first prompt, so the chat list no longer fills with "New chat". The
+  model's digest of the conversation replaces it when it arrives — which it may not, and waiting
+  for it used to leave every chat with the same placeholder. A title taken from a prompt is
+  flattened to one line and shortened, and a chat with nothing said yet still says "New chat".
+- A chat's title can be changed: **Rename** on any row of the chat list opens a field holding the
+  current name, and **Save** or Enter keeps it while Escape or **Cancel** puts the old one back. A
+  name of the user's is no longer replaced by a digest afterwards.
 - The chat list shows the chat the pane is in. It used to draw only the chats that had been
   filed, and a chat is filed when it is left — so a chat still open, or one whose run kept it
   from being filed, was missing from the list until the user opened another chat and came back.

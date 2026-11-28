@@ -13,8 +13,8 @@ use wassh_core::{Palette, RADIUS, SessionStatus};
 use wassh_core::HeaderHealth;
 use wassh_ui::widgets::{
     Button, ButtonKind, COPY_BUTTON_SIZE, COPY_FEEDBACK_MS, copy_button, password_input,
-    segmented, segmented_size, select_width, small_button, small_button_enabled,
-    text_area_with_id, ToastKind,
+    segmented, segmented_size, select_width, small_button, small_button_enabled, text_area_with_id,
+    text_input, ToastKind,
 };
 
 use super::agent::{
@@ -328,6 +328,10 @@ const BACK_ARROW_HEAD: f32 = 4.5;
 const BACK_ARROW_WIDTH: f32 = 1.8;
 /// Heading of the chat list.
 const CHAT_LIST_HEADING: &str = "Chats";
+/// A row's way into renaming its chat.
+const CHAT_RENAME_LABEL: &str = "Rename";
+/// What the title field says while it is empty.
+const CHAT_TITLE_HINT: &str = "Chat title";
 /// Label of the header button that leaves the open chat and starts an empty one.
 const NEW_CHAT_LABEL: &str = "New chat";
 /// What the chat list says when there is nothing to reopen.
@@ -794,6 +798,8 @@ pub struct AiAgent {
     questions: QuestionWizard,
     /// The prompt opened for editing in the transcript, if any.
     editing: Option<MessageEdit>,
+    /// The chat title being edited, and which chat it names.
+    renaming: Option<Rename>,
     /// The password being typed into the sudo card.
     sudo: String,
     /// The sudo command whose card took the keyboard, so a field that lost focus is not
@@ -918,6 +924,7 @@ impl Default for AiAgent {
             parsed_sub: Vec::new(),
             questions: QuestionWizard::default(),
             editing: None,
+            renaming: None,
             sudo: String::new(),
             sudo_focused: None,
             host_password: String::new(),
@@ -1121,6 +1128,7 @@ impl AiAgent {
         self.created = self.agent.now_ms;
         self.questions = QuestionWizard::default();
         self.editing = None;
+        self.renaming = None;
         self.queued.clear();
         self.parsed_sub.clear();
         // A pass belongs to the conversation that started it.
@@ -1147,6 +1155,7 @@ impl AiAgent {
             std::mem::replace(&mut self.chats[index], current)
         };
         self.agent.clear();
+        let digest = is_digest(&chat.title, &chat.turns);
         self.agent.turns = chat.turns;
         self.agent.history = chat.history;
         self.agent.adopt_subagents(chat.subagents);
@@ -1156,7 +1165,7 @@ impl AiAgent {
         self.agent.plan = chat.plan;
         self.agent.usage = chat.usage;
         self.created = chat.created;
-        self.generated_title = (chat.title != DEFAULT_CHAT_TITLE).then(|| chat.title.clone());
+        self.generated_title = digest.then(|| chat.title.clone());
         // A digest this chat was still waiting for goes on being written here.
         self.title_prompt = chat.title_prompt;
         self.title_job = chat.title_job;
@@ -1173,6 +1182,7 @@ impl AiAgent {
         self.attachments.clear();
         self.error = None;
         self.editing = None;
+        self.renaming = None;
         self.queued.clear();
         self.map_deep = None;
         self.map_pass_after_scan = false;
@@ -1834,7 +1844,9 @@ the commands. Callable now:",
                     images: Vec::new(),
                 }],
                 tools: Vec::new(),
-                max_tokens: 32,
+                // A title is a handful of words; the room is for models that think first and
+                // answer after, which an empty answer would otherwise cut off.
+                max_tokens: 64,
             };
             let result = complete_blocking(&request).map(|completion| completion.text.trim().to_owned());
             let _ = sender.send(result);
@@ -2166,7 +2178,7 @@ the commands. Callable now:",
                         title: if digest {
                             stored_title.to_owned()
                         } else {
-                            DEFAULT_CHAT_TITLE.to_owned()
+                            prompt_title(&turns).unwrap_or_else(|| DEFAULT_CHAT_TITLE.to_owned())
                         },
                         // A file written before chats carried their start keeps the order
                         // it stored them in; 0 stays free for "not stamped yet".
@@ -2209,6 +2221,9 @@ the commands. Callable now:",
     fn title(&self) -> String {
         self.generated_title
             .clone()
+            // Until the model's digest lands — or when it cannot be asked — the first prompt
+            // names the chat, so a conversation is never "New chat" once it has said anything.
+            .or_else(|| prompt_title(&self.agent.turns))
             .unwrap_or_else(|| DEFAULT_CHAT_TITLE.to_owned())
     }
 
@@ -3281,23 +3296,51 @@ the commands. Callable now:",
         let mut open_subagent = None;
         let mut open_stats = None;
         let mut toggled = None;
+        let mut renaming_started = None;
         let mut live_reply = ChatRowReply::default();
         let live_created = self.created;
+        // Read before the row is lent to the closure, so naming a chat can borrow the chats.
+        let live_present = live.is_some();
+        // The field being typed into, lent to the list so the borrow of one field does not
+        // block the others.
+        let mut renaming = self.renaming.take();
+        let mut rename_action = RenameAction::None;
         egui::ScrollArea::vertical()
             .id_salt("ai-chats")
             .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if let Some(live) = &live {
-                    let expanded = self.expanded_chats.contains(&live_created);
-                    live_reply = chat_row(ui, palette, live, expanded);
+                    if let Some(field) = renaming
+                        .as_mut()
+                        .filter(|rename| rename.target == RenameTarget::Live)
+                    {
+                        rename_action = rename_row(ui, palette, field);
+                    } else {
+                        let expanded = self.expanded_chats.contains(&live_created);
+                        live_reply = chat_row(ui, palette, live, expanded);
+                    }
                 }
                 for index in chat_order(&self.chats) {
                     let chat = &self.chats[index];
+                    if let Some(field) = renaming
+                        .as_mut()
+                        .filter(|rename| rename.target == RenameTarget::Filed(chat.created))
+                    {
+                        rename_action = rename_row(ui, palette, field);
+                        continue;
+                    }
                     let expanded = self.expanded_chats.contains(&chat.created);
                     let row = chat_row(ui, palette, &chat.summary(), expanded);
                     if row.open {
                         open = Some(index);
+                    }
+                    if row.rename {
+                        renaming_started = Some(Rename {
+                            target: RenameTarget::Filed(chat.created),
+                            text: chat.title.clone(),
+                            opening: true,
+                        });
                     }
                     if row.toggle {
                         toggled = Some(chat.created);
@@ -3310,7 +3353,30 @@ the commands. Callable now:",
                     }
                 }
             });
-        let toggled = toggled.or((live_reply.toggle && live.is_some()).then_some(live_created));
+        if let Some(started) = renaming_started {
+            renaming = Some(started);
+        } else if live_reply.rename {
+            renaming = Some(Rename {
+                target: RenameTarget::Live,
+                text: title.clone(),
+                opening: true,
+            });
+        }
+        match rename_action {
+            RenameAction::Save => {
+                if let Some(field) = &renaming {
+                    let name = field.text.trim().to_owned();
+                    if !name.is_empty() {
+                        self.name_chat(field.target, name);
+                    }
+                }
+                renaming = None;
+            }
+            RenameAction::Cancel => renaming = None,
+            RenameAction::None => {}
+        }
+        self.renaming = renaming;
+        let toggled = toggled.or((live_reply.toggle && live_present).then_some(live_created));
         if let Some(created) = toggled
             && !self.expanded_chats.remove(&created)
         {
@@ -3334,6 +3400,28 @@ the commands. Callable now:",
             self.open_chat(index);
         } else if live_reply.open {
             self.view = ChatView::Chat;
+        }
+    }
+
+    /// Name a chat, and stop asking the model to digest it: the name is the user's now.
+    fn name_chat(&mut self, target: RenameTarget, title: String) {
+        match target {
+            RenameTarget::Live => {
+                self.generated_title = Some(title);
+                self.title_prompt = None;
+                self.title_job = None;
+            }
+            RenameTarget::Filed(created) => {
+                if let Some(chat) = self
+                    .chats
+                    .iter_mut()
+                    .find(|chat| chat.created == created)
+                {
+                    chat.title = title;
+                    chat.title_prompt = None;
+                    chat.title_job = None;
+                }
+            }
         }
     }
 
@@ -3498,6 +3586,8 @@ fn subagent_row(ui: &mut Ui, palette: &Palette, sub: &Subagent) -> egui::Rect {
 struct ChatRowReply {
     /// The card itself was clicked: open the chat.
     open: bool,
+    /// "Rename" was clicked: name this chat.
+    rename: bool,
     /// The usage note was clicked: show what this chat cost.
     stats: bool,
     /// The sub-agent note was clicked: show or hide the sub-agent cards.
@@ -3519,6 +3609,7 @@ fn chat_row(
     let mut reply = ChatRowReply::default();
     let mut note_rect = None;
     let mut stats_rect = None;
+    let mut rename_rect = None;
     let mut sub_rects: Vec<(usize, egui::Rect)> = Vec::new();
     let response = egui::Frame::NONE
         .fill(to_color32(palette.bg_panel_2))
@@ -3535,15 +3626,22 @@ fn chat_row(
                             .strong()
                             .color(to_color32(palette.text)),
                     );
-                    // A chat's numbers are one click away, on every chat that has any: a
-                    // card is a place to look from, not only one to open.
-                    if !chat.spent {
-                        return;
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        stats_rect = Some(
+                        // A chat's numbers are one click away, on every chat that has any: a
+                        // card is a place to look from, not only one to open.
+                        if chat.spent {
+                            stats_rect = Some(
+                                ui.label(
+                                    egui::RichText::new(USAGE_LABEL)
+                                        .size(10.0)
+                                        .color(to_color32(palette.accent)),
+                                )
+                                .rect,
+                            );
+                        }
+                        rename_rect = Some(
                             ui.label(
-                                egui::RichText::new(USAGE_LABEL)
+                                egui::RichText::new(CHAT_RENAME_LABEL)
                                     .size(10.0)
                                     .color(to_color32(palette.accent)),
                             )
@@ -3612,15 +3710,17 @@ fn chat_row(
     if let Some(pos) = pointer {
         let over_note = note_rect.is_some_and(|rect| rect.contains(pos));
         let over_stats = stats_rect.is_some_and(|rect| rect.contains(pos));
+        let over_rename = rename_rect.is_some_and(|rect| rect.contains(pos));
         let over_sub = sub_rects.iter().find(|(_, rect)| rect.contains(pos));
-        if over_note || over_stats || over_sub.is_some() {
+        if over_note || over_stats || over_rename || over_sub.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if clicked {
-            match (over_stats, over_note, over_sub) {
-                (true, _, _) => reply.stats = true,
-                (false, true, _) => reply.toggle = true,
-                (false, false, Some((position, _))) => reply.subagent = Some(*position),
+            match (over_stats, over_rename, over_note, over_sub) {
+                (true, _, _, _) => reply.stats = true,
+                (_, true, _, _) => reply.rename = true,
+                (_, _, true, _) => reply.toggle = true,
+                (_, _, _, Some((position, _))) => reply.subagent = Some(*position),
                 _ => reply.open = true,
             }
         }
@@ -3672,6 +3772,8 @@ fn first_prompt(turns: &[Turn]) -> Option<&str> {
 /// from a digest and asked for again.
 fn prompt_title(turns: &[Turn]) -> Option<String> {
     let prompt = first_prompt(turns)?;
+    // On one line: a prompt is often several, and a row names a chat, not repeats it.
+    let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let too_long = prompt.chars().count() > TITLE_MAX_CHARS;
     let mut title: String = prompt.chars().take(TITLE_MAX_CHARS).collect();
     if too_long {
@@ -3776,6 +3878,79 @@ struct TranscriptReply {
     bubbles: Vec<(usize, egui::Rect)>,
     /// The edited prompt waiting to go out, as turn index and text.
     submitted: Option<(usize, String)>,
+}
+
+/// A chat whose title is being renamed.
+struct Rename {
+    /// Which chat it names.
+    target: RenameTarget,
+    /// What the field holds.
+    text: String,
+    /// Whether the field still has to take the keyboard.
+    opening: bool,
+}
+
+/// Which chat a rename is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    /// The conversation the pane is in.
+    Live,
+    /// A filed chat, by when it was started.
+    Filed(u64),
+}
+
+/// What the title field did this frame.
+enum RenameAction {
+    /// Still typing.
+    None,
+    /// Put the old title back.
+    Cancel,
+    /// Take the field's text as the title.
+    Save,
+}
+
+/// The field a chat's title is edited in, and the buttons that end it.
+fn rename_row(ui: &mut Ui, palette: &Palette, rename: &mut Rename) -> RenameAction {
+    let mut action = RenameAction::None;
+    egui::Frame::NONE
+        .fill(to_color32(palette.bg_panel_2))
+        .stroke(egui::Stroke::new(1.0, to_color32(palette.accent)))
+        .corner_radius(RADIUS)
+        .inner_margin(egui::Margin::symmetric(CHAT_ROW_PADDING as i8, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let field = text_input(ui, palette, &mut rename.text, CHAT_TITLE_HINT);
+            if rename.opening {
+                field.request_focus();
+                rename.opening = false;
+            }
+            if field.has_focus() && enter_press(ui).is_some() {
+                action = RenameAction::Save;
+            }
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Button::new("Save")
+                    .compact()
+                    .primary()
+                    .show(ui, palette)
+                    .clicked()
+                {
+                    action = RenameAction::Save;
+                }
+                if Button::new("Cancel")
+                    .compact()
+                    .show(ui, palette)
+                    .clicked()
+                {
+                    action = RenameAction::Cancel;
+                }
+            });
+        });
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        action = RenameAction::Cancel;
+    }
+    ui.add_space(6.0);
+    action
 }
 
 /// A prompt opened for editing in the transcript.
@@ -9212,14 +9387,14 @@ mod tests {
             pinned < PINNED_TOP_MAX,
             "the newest message is pinned at the top of the transcript: {rows:?}"
         );
-        // The chat is named by its digest, so the first question shows nowhere: its own
-        // bubble has scrolled away and the title row no longer repeats it.
+        // The first prompt names the chat until a digest does, so it is in the title row
+        // at the top and its own bubble has scrolled away.
         assert_eq!(
             rows.iter()
                 .filter(|(_, text)| text == "first question")
                 .count(),
-            0,
-            "the prompt is not repeated as the chat's title: {rows:?}"
+            1,
+            "the title names the chat by its prompt: {rows:?}"
         );
     }
 
@@ -9576,22 +9751,6 @@ mod tests {
     }
 
     #[test]
-    fn the_header_names_the_chat_by_its_digest_not_by_its_prompt() {
-        let mut plugin = AiAgent::default();
-        plugin.agent.turns.push(Turn::User {
-            text: "x".repeat(200),
-            meta: UserMeta::default(),
-        });
-        assert_eq!(
-            plugin.title(),
-            DEFAULT_CHAT_TITLE,
-            "a prompt is not a title"
-        );
-        plugin.generated_title = Some("Short digest".to_owned());
-        assert_eq!(plugin.title(), "Short digest");
-    }
-
-    #[test]
     fn the_conversation_is_written_back_for_the_store() {
         let mut settings = serde_json::Map::new();
         settings.insert(
@@ -9743,6 +9902,181 @@ mod tests {
             plugin.chats.len(),
             before + 1,
             "the filed chat is dropped by the list frame"
+        );
+    }
+
+    #[test]
+    fn the_first_prompt_is_digested_into_a_title() {
+        // The answer to a title request is a plain completion, not a stream.
+        const TITLE: &str = "{\"choices\":[{\"message\":{\"content\":\"Restart nginx on db-1\"}}]}";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, _requests) = answering("application/json", TITLE, MODELS);
+        let mut settings: serde_json::Map<String, Value> = [(
+            PROVIDERS_KEY.to_owned(),
+            json!([{ "id": "local", "name": "Local", "protocol": "openai",
+                     "baseUrl": base_url, "models": ["test-model"] }]),
+        )]
+        .into_iter()
+        .collect();
+        let mut plugin = AiAgent::default();
+        plugin.model = "test-model".to_owned();
+        plugin.agent.turns.push(Turn::User {
+            text: "restart nginx on db-1 please".to_owned(),
+            meta: UserMeta::default(),
+        });
+        plugin.title_prompt = Some("restart nginx on db-1 please".to_owned());
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while plugin.generated_title.is_none() && std::time::Instant::now() < deadline {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(plugin.title(), "Restart nginx on db-1");
+    }
+
+    #[test]
+    fn a_chat_is_named_by_its_first_prompt_until_a_digest_lands() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.turns.push(Turn::User {
+            text: "  restart nginx\n on db-1  please ".to_owned(),
+            meta: UserMeta::default(),
+        });
+        assert_eq!(
+            plugin.title(),
+            "restart nginx on db-1 please",
+            "a prompt names the chat before any digest does, on one line"
+        );
+        plugin.generated_title = Some("Restart nginx".to_owned());
+        assert_eq!(plugin.title(), "Restart nginx", "the digest wins");
+    }
+
+    #[test]
+    fn a_long_prompt_is_shortened_to_a_title() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.turns.push(Turn::User {
+            text: "x".repeat(4 * TITLE_MAX_CHARS),
+            meta: UserMeta::default(),
+        });
+        let title = plugin.title();
+        assert_eq!(title.chars().count(), TITLE_MAX_CHARS + 1, "{title}");
+        assert!(title.ends_with('…'), "{title}");
+    }
+
+    #[test]
+    fn a_chat_without_a_prompt_keeps_the_default_title() {
+        let plugin = AiAgent::default();
+        assert_eq!(plugin.title(), DEFAULT_CHAT_TITLE);
+    }
+
+    #[test]
+    fn a_filed_chat_can_be_renamed_from_the_list() {
+        let mut plugin = AiAgent::default();
+        plugin.generated_title = Some("First digest".to_owned());
+        plugin.agent.turns.push(Turn::User {
+            text: "first question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.chats.len(), 1, "the chat was filed");
+        plugin.chats[0].title_prompt = Some("first question".to_owned());
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rename = rows
+            .iter()
+            .find(|(_, _, text)| text == CHAT_RENAME_LABEL)
+            .cloned()
+            .unwrap_or_else(|| panic!("no way to rename a chat: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(rename));
+        let field = plugin.renaming.as_mut().expect("the title field opened");
+        assert_eq!(field.target, RenameTarget::Filed(plugin.chats[0].created));
+        assert_eq!(field.text, "First digest", "the field holds the old title");
+        field.text = "Restart db-1".to_owned();
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let save = rows
+            .iter()
+            .find(|(_, _, text)| text == "Save")
+            .cloned()
+            .expect("a Save button");
+        frame(&mut plugin, &mut settings, &ctx, click(save));
+        assert!(plugin.renaming.is_none(), "the field closed");
+        assert_eq!(plugin.chats[0].title, "Restart db-1", "the chat was renamed");
+        assert!(
+            plugin.chats[0].title_prompt.is_none(),
+            "a name of the user's is not digested away"
+        );
+    }
+
+    #[test]
+    fn the_open_chat_can_be_renamed_from_the_list() {
+        // A run in flight keeps the chat live, so its rename starts from the pane's.
+        let (mut plugin, worker) = busy_pane();
+        plugin.generated_title = Some("First digest".to_owned());
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rename = rows
+            .iter()
+            .find(|(_, _, text)| text == CHAT_RENAME_LABEL)
+            .cloned()
+            .expect("a Rename action");
+        frame(&mut plugin, &mut settings, &ctx, click(rename));
+        let field = plugin.renaming.as_mut().expect("the title field opened");
+        assert_eq!(field.target, RenameTarget::Live);
+        field.text = "Called this".to_owned();
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let save = rows
+            .iter()
+            .find(|(_, _, text)| text == "Save")
+            .cloned()
+            .expect("a Save button");
+        frame(&mut plugin, &mut settings, &ctx, click(save));
+        assert_eq!(plugin.title(), "Called this", "the pane shows the new name");
+        assert!(
+            plugin.title_prompt.is_none(),
+            "the digest must not name it again"
+        );
+        drop(worker);
+    }
+
+    #[test]
+    fn a_rename_can_be_called_off() {
+        let mut plugin = AiAgent::default();
+        plugin.generated_title = Some("First digest".to_owned());
+        plugin.agent.turns.push(Turn::User {
+            text: "first question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rename = rows
+            .iter()
+            .find(|(_, _, text)| text == CHAT_RENAME_LABEL)
+            .cloned()
+            .expect("a Rename action");
+        frame(&mut plugin, &mut settings, &ctx, click(rename));
+        plugin.renaming.as_mut().expect("open").text = "Ignored".to_owned();
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let cancel = rows
+            .iter()
+            .find(|(_, _, text)| text == "Cancel")
+            .cloned()
+            .expect("a Cancel button");
+        frame(&mut plugin, &mut settings, &ctx, click(cancel));
+        assert!(plugin.renaming.is_none(), "the field closed");
+        assert_eq!(
+            plugin.chats[0].title, "First digest",
+            "the name is unchanged"
         );
     }
 
@@ -9971,12 +10305,15 @@ mod tests {
         plugin.title_prompt = Some("what is the pump doing".to_owned());
         // Filed while the digest is still to be written: the work goes with the chat.
         plugin.begin_new_chat();
-        assert_eq!(plugin.chats[0].title, DEFAULT_CHAT_TITLE);
+        assert_eq!(
+            plugin.chats[0].title, "what is the pump doing",
+            "the prompt names the chat until the digest lands"
+        );
 
         let ctx = egui::Context::default();
         for _ in 0..50 {
             frame(&mut plugin, &mut settings, &ctx, Vec::new());
-            if plugin.chats[0].title != DEFAULT_CHAT_TITLE {
+            if plugin.chats[0].title == "Check the pump" {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -10470,7 +10807,7 @@ mod tests {
         );
         let mut plugin = AiAgent::default();
         draw(&mut plugin, &mut settings);
-        assert_eq!(plugin.chats[0].title, DEFAULT_CHAT_TITLE);
+        assert_eq!(plugin.chats[0].title, "what is on the line");
         assert_eq!(
             plugin.chats[0].title_prompt.as_deref(),
             Some("what is on the line"),
@@ -10740,7 +11077,8 @@ mod tests {
         let mut plugin = AiAgent::default();
         draw(&mut plugin, &mut settings);
         assert_eq!(plugin.chats.len(), 1);
-        assert_eq!(plugin.chats[0].title, "New chat", "a prompt is not a title");
+        // Read back from a file without a digest: the prompt names the chat again.
+        assert_eq!(plugin.chats[0].title, "old chat");
         assert_eq!(plugin.chats[0].cwd, "/srv");
         // The picker is painted.
         let painted = draw(&mut plugin, &mut settings);
