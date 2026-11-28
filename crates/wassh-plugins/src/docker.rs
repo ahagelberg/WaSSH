@@ -65,6 +65,8 @@ pub const DETECT_KEY: &str = "docker.detect";
 pub const ROOT_KEY: &str = "docker.root";
 /// Key image pulls are requested under.
 pub const PULL_KEY: &str = "docker.pull";
+/// Key the lookup of an id-only image's name is requested under.
+pub const TAGS_KEY: &str = "docker.imagetags";
 /// Key one-off changes (remove image, create volume, …) are requested under.
 pub const CHANGE_KEY: &str = "docker.change";
 /// Key container updates (inspect + pull + recreate) are requested under.
@@ -544,6 +546,10 @@ pub struct DockerManager {
     updating: Vec<Update>,
     stale: Vec<String>,
     pull_queue: Vec<String>,
+    /// Containers whose image `docker ps` only knew by id, waiting for the name it has.
+    resolve_queue: Vec<(String, String, String)>,
+    /// The image name found for a container whose image was only an id, by container id.
+    image_names: BTreeMap<String, String>,
     /// How often each key has been asked, so a cached answer is read once.
     attempts: BTreeMap<&'static str, u32>,
     handled: BTreeMap<&'static str, u32>,
@@ -1081,6 +1087,42 @@ impl DockerManager {
     }
 
     fn poll_pull(&mut self, access: &mut dyn CommandAccess) {
+        // A container `docker ps` only knew by image id: find the name the image still has,
+        // because an id is not something a registry will pull.
+        if let Some(outcome) = self.take(access, TAGS_KEY) {
+            if let Some((id, name, image)) = self.resolve_queue.first().cloned() {
+                self.resolve_queue.remove(0);
+                match outcome.error {
+                    Some(error) => self.failed(TAGS_KEY, error),
+                    None => match model::first_tag(&outcome.stdout) {
+                        Some(tag) => {
+                            self.image_names.insert(id, tag.clone());
+                            if !self.pull_queue.contains(&tag) {
+                                self.pull_queue.push(tag);
+                            }
+                        }
+                        None => self.warn(format!(
+                            "Could not check {name}: its image ({image}) has no name to ask \
+                             the registry for."
+                        )),
+                    },
+                }
+            }
+        }
+        // One image at a time, so a slow registry cannot pile requests up.
+        if !self.resolve_queue.is_empty()
+            && !access.is_running(TAGS_KEY)
+            && !access.is_running(PULL_KEY)
+        {
+            let (_, _, image) = &self.resolve_queue[0];
+            match model::image_tags_command(&self.settings.socket, image) {
+                Some(command) => self.run(access, TAGS_KEY, &command),
+                None => {
+                    self.resolve_queue.remove(0);
+                }
+            }
+            return;
+        }
         if let Some(outcome) = self.take(access, PULL_KEY) {
             let image = self.pull_queue.first().cloned();
             match outcome.error {
@@ -1150,8 +1192,9 @@ impl DockerManager {
                         .and_then(|value| {
                             value.as_array().and_then(|items| items.first().cloned())
                         });
+                    let image = self.image_names.get(&update).cloned();
                     match document.and_then(|document| {
-                        model::recreate_script(&self.settings.socket, &document)
+                        model::recreate_script(&self.settings.socket, &document, image.as_deref())
                     }) {
                         Some(script) => {
                             if let Some(entry) = self.updating.first_mut() {
@@ -1189,9 +1232,19 @@ impl DockerManager {
     }
 
     /// Note which containers run `image`, so they show as outdated.
+    ///
+    /// A container `docker ps` knows by image id is matched by the name found for that id, so
+    /// pulling the name marks it too.
     fn mark_stale(&mut self, image: &str) {
+        let named: Vec<String> = self
+            .image_names
+            .iter()
+            .filter(|(_, name)| name.as_str() == image)
+            .map(|(id, _)| id.clone())
+            .collect();
         for container in &self.containers {
-            if container.image == image && !self.stale.contains(&container.id) {
+            let runs = container.image == image || named.contains(&container.id);
+            if runs && !self.stale.contains(&container.id) {
                 self.stale.push(container.id.clone());
             }
         }
@@ -1223,6 +1276,11 @@ impl DockerManager {
         self.toasts.push((ToastKind::Error, text));
     }
 
+    /// Something the pane could not do on the way, short of a failure.
+    fn warn(&mut self, text: String) {
+        self.toasts.push((ToastKind::Warning, text));
+    }
+
     // --- containers -----------------------------------------------------
 
     fn draw_containers(
@@ -1237,22 +1295,16 @@ impl DockerManager {
                 self.run_open = true;
             }
             let can_check = self.pull_queue.is_empty()
+                && self.resolve_queue.is_empty()
                 && self
                     .containers
                     .iter()
                     .any(|container| container.is_running());
             if small_button_enabled(ui, palette, "Check updates", can_check) {
-                let (images, skipped) = self.update_check();
+                let (images, to_resolve) = self.update_check();
                 self.pull_queue = images;
-                let note = if skipped.is_empty() {
-                    "Checking the registry for newer images…".to_owned()
-                } else {
-                    format!(
-                        "Checking the registry for newer images… (no tag to pull for {})",
-                        skipped.join(", ")
-                    )
-                };
-                self.notify(note);
+                self.resolve_queue = to_resolve;
+                self.notify("Checking the registry for newer images…".to_owned());
             }
             let stale = std::mem::take(&mut self.stale);
             let label = format!("Update all ({})", stale.len());
@@ -1535,50 +1587,43 @@ impl DockerManager {
     }
 
     fn queue_updates(&mut self, ids: &[String]) {
-        let mut updating = Vec::new();
-        let mut untagged = Vec::new();
-        for id in ids {
-            let Some(container) = self.containers.iter().find(|container| &container.id == id) else {
-                continue;
-            };
-            // An image with no name cannot be pulled, so there is no newer one to install.
-            if !model::is_pullable(&container.image) {
-                untagged.push(container.name.clone());
-                continue;
-            }
-            updating.push(Update {
-                id: container.id.clone(),
-                name: container.name.clone(),
-                inspecting: false,
-            });
-        }
-        if !untagged.is_empty() {
-            self.notify_failure(format!(
-                "Nothing to pull for {}: the image has no tag to ask the registry about.",
-                untagged.join(", ")
-            ));
-        }
-        self.updating = updating;
+        self.updating = ids
+            .iter()
+            .filter_map(|id| {
+                self.containers
+                    .iter()
+                    .find(|container| &container.id == id)
+                    .map(|container| Update {
+                        id: container.id.clone(),
+                        name: container.name.clone(),
+                        inspecting: false,
+                    })
+            })
+            .collect();
     }
 
-    /// The images to ask the registry about, and the containers it cannot be asked about.
+    /// What the check has to ask the registry about: the references that name something, and
+    /// the containers whose image `docker ps` only knew by id, in `(id, name, image)` form.
     ///
     /// Only what runs is checked, and an image is asked about once however many containers
-    /// share it. A container whose image has no repository name — `docker ps` prints its id
-    /// then — is named instead, because pulling an id is refused by the daemon.
-    fn update_check(&self) -> (Vec<String>, Vec<String>) {
+    /// share it.
+    fn update_check(&self) -> (Vec<String>, Vec<(String, String, String)>) {
         let mut images: Vec<String> = Vec::new();
-        let mut untagged: Vec<String> = Vec::new();
+        let mut to_resolve: Vec<(String, String, String)> = Vec::new();
         for container in self.containers.iter().filter(|container| container.is_running()) {
-            if !model::is_pullable(&container.image) {
-                untagged.push(container.name.clone());
-                continue;
-            }
-            if !images.contains(&container.image) {
-                images.push(container.image.clone());
+            if model::is_pullable(&container.image) {
+                if !images.contains(&container.image) {
+                    images.push(container.image.clone());
+                }
+            } else if !to_resolve.iter().any(|(_, _, image)| *image == container.image) {
+                to_resolve.push((
+                    container.id.clone(),
+                    container.name.clone(),
+                    container.image.clone(),
+                ));
             }
         }
-        (images, untagged)
+        (images, to_resolve)
     }
 
     /// Open a container's card, or close it again when it is already open.
@@ -3627,7 +3672,8 @@ mod tests {
     }
 
     #[test]
-    fn a_container_whose_image_has_no_tag_is_never_pulled() {
+    fn a_container_known_by_image_id_is_checked_and_updated_by_its_images_name() {
+        let untagged_id = "sha256:9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa";
         let mut pane = pane();
         pane.containers = vec![
             Container {
@@ -3641,29 +3687,75 @@ mod tests {
             Container {
                 id: "def".to_owned(),
                 name: "local".to_owned(),
-                image: "sha256:9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa9f2c1b7d9e01aaaa"
-                    .to_owned(),
+                image: untagged_id.to_owned(),
                 state: "running".to_owned(),
                 ..Container::default()
             },
         ];
-        let (images, untagged) = pane.update_check();
-        assert_eq!(images, ["nginx:latest"], "only the named image is asked about");
-        assert_eq!(untagged, ["local"], "the untagged one is named instead");
-
-        // Updating one is refused with its name, rather than failing at the daemon.
-        pane.queue_updates(&["def".to_owned()]);
-        assert!(pane.updating.is_empty(), "nothing was queued to update");
+        let (images, to_resolve) = pane.update_check();
+        assert_eq!(images, ["nginx:latest"], "a named image is pulled as it is");
         assert_eq!(
-            pane.toasts.last().map(|(kind, text)| (*kind, text.as_str())),
-            Some((
-                ToastKind::Error,
-                "Nothing to pull for local: the image has no tag to ask the registry about."
-            ))
+            to_resolve,
+            [("def".to_owned(), "local".to_owned(), untagged_id.to_owned())],
+            "an id is looked up before anything is pulled"
         );
-        // The named one still is.
-        pane.queue_updates(&["abc".to_owned()]);
-        assert_eq!(pane.updating.len(), 1);
+
+        // The lookup answers with the name the image still has, which is then pulled.
+        assert_eq!(images, ["nginx:latest"]);
+        pane.pull_queue = Vec::new();
+        pane.resolve_queue = to_resolve;
+        let mut access = Stub::default();
+        pane.poll(&mut access);
+        let (key, command) = access.commands.last().cloned().expect("the lookup runs");
+        assert_eq!(key, TAGS_KEY);
+        assert!(command.starts_with("docker image inspect --format"), "{command}");
+        assert!(command.contains(untagged_id), "{command}");
+        access.finish(
+            TAGS_KEY,
+            output(r#"["local/app:latest","local/app:1.2"]"#, Some(0)),
+        );
+        pane.poll(&mut access);
+        assert_eq!(
+            pane.image_names.get("def").map(String::as_str),
+            Some("local/app:latest"),
+            "the first name is the one used"
+        );
+        // ...and the name is what gets pulled, so a newer one marks the container.
+        let (key, command) = access.commands.last().cloned().expect("the pull runs");
+        assert_eq!(key, PULL_KEY);
+        assert_eq!(command, "docker pull 'local/app:latest'");
+        access.finish(
+            PULL_KEY,
+            output("Status: Downloaded newer image for local/app:latest", Some(0)),
+        );
+        pane.poll(&mut access);
+        assert_eq!(pane.stale, ["def"], "the container with the id image is marked");
+        assert!(pane.resolve_queue.is_empty());
+
+        // Updating it pulls and recreates from that name, not from the id.
+        pane.queue_updates(&["def".to_owned()]);
+        assert_eq!(pane.updating.len(), 1, "it can be updated at all");
+    }
+
+    #[test]
+    fn an_image_with_no_name_at_all_is_reported_when_its_lookup_answers_nothing() {
+        let mut pane = pane();
+        pane.resolve_queue = vec![(
+            "def".to_owned(),
+            "local".to_owned(),
+            "sha256:9f2c1b7d9e01aaaa".to_owned(),
+        )];
+        let mut access = Stub::default();
+        pane.poll(&mut access);
+        access.finish(TAGS_KEY, output("null", Some(0)));
+        pane.poll(&mut access);
+        assert!(pane.image_names.is_empty(), "nothing was found to pull");
+        assert!(pane.pull_queue.is_empty(), "so nothing is pulled");
+        assert!(
+            pane.toasts.iter().any(|(_, text)| text.contains("local")),
+            "the container is named in the problem: {:?}",
+            pane.toasts
+        );
     }
 
     #[test]

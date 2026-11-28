@@ -64,13 +64,17 @@
 
 ### Fixed
 
-- **Check updates** no longer fails on a container whose image has no repository name. `docker ps`
-  prints an id (`sha256:…`) where a name would be for an image that was built locally, created
-  from an id, or has since been untagged; pulling an id is refused by the daemon, which is the
-  "pull access denied for sha256:…" that stopped the whole check. Those containers are named in
-  the notice instead, every other image is still checked, and one image the registry refuses no
-  longer abandons the rest of the queue. Updating such a container is refused up front, with its
-  name, rather than by a registry error after the pull.
+- **Check updates** works for a container whose image `docker ps` only knows by id
+  (`sha256:…`): built locally, created from an id, or untagged since. Pulling an id is refused by
+  the daemon — the "pull access denied for sha256:…" that stopped the whole check — so the pane
+  now asks `docker image inspect` for the names the image still has and pulls the first one, then
+  marks the container through that name. **Update** pulls and recreates from the same name, so the
+  container comes back tagged. One image the registry refuses no longer abandons the rest of the
+  queue either.
+- The check's toast says only what it is doing. A container that cannot be checked — its image has
+  no name at all — is named in a **warning** afterwards, and a registry refusal is still an error;
+  neither is announced before the check starts. Toasts gained a warning kind for problems that
+  are not failures.
 - A container with a newer image now offers **Update** where its own details are, instead of
   only in its right-click menu and the **Update all** button in the header. The button appears
   on the card that is marked as having an update, sits beside **Open shell**, and stays disabled

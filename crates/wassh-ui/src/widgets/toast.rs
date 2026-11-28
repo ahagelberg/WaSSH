@@ -25,6 +25,8 @@ pub const MARGIN: f32 = 16.0;
 pub enum ToastKind {
     /// Neutral confirmation.
     Info,
+    /// Something worth knowing that did not fail.
+    Warning,
     /// Something went wrong.
     Error,
 }
@@ -33,6 +35,7 @@ impl ToastKind {
     fn tone(self) -> Tone {
         match self {
             Self::Info => Tone::Info,
+            Self::Warning => Tone::Warning,
             Self::Error => Tone::Danger,
         }
     }

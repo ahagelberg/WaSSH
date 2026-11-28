@@ -548,13 +548,40 @@ pub fn pull_command(socket: &str, reference: &str) -> String {
 /// sha256:…") and there is nothing to check.
 pub fn is_pullable(reference: &str) -> bool {
     let reference = reference.trim();
-    !reference.is_empty() && reference != "<none>" && !is_image_id(reference)
+    !reference.is_empty()
+        && !reference.starts_with("<none>")
+        && !is_image_id(reference)
 }
 
 /// Whether `text` is an image id and nothing else, with or without its `sha256:` prefix.
 fn is_image_id(text: &str) -> bool {
     let id = text.strip_prefix("sha256:").unwrap_or(text);
     id.len() >= 12 && id.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// The tags an image carries, as JSON, so a container `docker ps` only knows by id can be
+/// asked about by the name the image still has.
+pub fn image_tags_command(socket: &str, id: &str) -> Option<String> {
+    is_safe_name(id).then(|| {
+        format!(
+            "docker{} image inspect --format {} {}",
+            socket_flag(socket),
+            shell_quote("{{json .RepoTags}}"),
+            shell_quote(id)
+        )
+    })
+}
+
+/// The first name in `docker image inspect`'s `RepoTags` answer, when the image has one.
+///
+/// A dangling image answers `null` or `[]`, and a tag of `<none>:<none>` is no name either.
+pub fn first_tag(text: &str) -> Option<String> {
+    let tags: Value = serde_json::from_str(text.trim()).ok()?;
+    tags.as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|tag| is_pullable(tag))
+        .map(str::to_owned)
 }
 
 /// Remove an image.
@@ -1170,11 +1197,18 @@ pub fn format_bytes(bytes: u64) -> String {
 /// configuration, as the reference's `updateService` did: pull the tag, stop and
 /// rename the old container, create and start the replacement, and put the old
 /// one back when the replacement refuses to start.
-pub fn recreate_script(socket: &str, document: &Value) -> Option<String> {
-    let create = recreate_command(socket, document)?;
+///
+/// `image` names the image to pull and run when the container's own reference is an id that no
+/// registry would accept — the name its image still carries, from
+/// [`first_tag`].
+pub fn recreate_script(socket: &str, document: &Value, image: Option<&str>) -> Option<String> {
+    let create = recreate_command(socket, document, image)?;
     let name = field(document, "Name").trim_start_matches('/').to_owned();
     let id = field(document, "Id");
-    let image = field(document.get("Config")?, "Image");
+    let image = match image {
+        Some(image) => image.to_owned(),
+        None => field(document.get("Config")?, "Image"),
+    };
     if name.is_empty() || id.is_empty() {
         return None;
     }
@@ -1214,10 +1248,14 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 ///
 /// Port of the reference's `recreate.ts`: ports, mounts, environment, restart
 /// policy, networks, labels and the entrypoint/command all carry over.
-pub fn recreate_command(socket: &str, document: &Value) -> Option<String> {
+pub fn recreate_command(
+    socket: &str,
+    document: &Value,
+    image: Option<&str>,
+) -> Option<String> {
     let config = document.get("Config")?;
     let host = document.get("HostConfig");
-    let image = field(config, "Image");
+    let image = image.map_or_else(|| field(config, "Image"), str::to_owned);
     if image.is_empty() {
         return None;
     }
@@ -1686,13 +1724,31 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let command = recreate_command(DEFAULT_SOCKET, &document).unwrap();
+        let command = recreate_command(DEFAULT_SOCKET, &document, None).unwrap();
         assert_eq!(
             command,
             "docker create --name 'web' --restart unless-stopped -u 'www' -w '/srv' -t \
              -p '8080:80/tcp' -v 'site:/srv:ro' -e 'TZ=UTC' --label 'tier=web' --network 'backend' \
              --entrypoint '/docker-entrypoint.sh' 'nginx:latest' nginx -g daemon off;"
         );
+    }
+
+    #[test]
+    fn an_id_only_container_is_updated_by_the_name_its_image_has() {
+        let document: Value = serde_json::from_str(
+            r#"{"Id":"8f2c1b7d9e01","Name":"/web",
+                "Config":{"Image":"sha256:aaa","Env":[],"Entrypoint":null,"Cmd":["nginx"]},
+                "HostConfig":{"RestartPolicy":{"Name":"always"}},
+                "Mounts":[],"NetworkSettings":{"Networks":{"bridge":{}}}}"#,
+        )
+        .unwrap();
+        let script = recreate_script(DEFAULT_SOCKET, &document, Some("nginx:latest")).unwrap();
+        assert!(script.contains("docker pull 'nginx:latest'"), "{script}");
+        assert!(
+            script.contains("docker create --name 'web' --restart always 'nginx:latest'"),
+            "the new container is named after the image too: {script}"
+        );
+        assert!(!script.contains("sha256:aaa"), "{script}");
     }
 
     #[test]
@@ -1704,7 +1760,7 @@ mod tests {
                 "Mounts":[],"NetworkSettings":{"Networks":{"bridge":{}}}}"#,
         )
         .unwrap();
-        let script = recreate_script(DEFAULT_SOCKET, &document).unwrap();
+        let script = recreate_script(DEFAULT_SOCKET, &document, None).unwrap();
         assert!(
             script.starts_with("set -e; docker pull 'nginx:latest'"),
             "{script}"
