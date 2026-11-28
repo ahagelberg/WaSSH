@@ -559,17 +559,39 @@ fn is_image_id(text: &str) -> bool {
     id.len() >= 12 && id.chars().all(|character| character.is_ascii_hexdigit())
 }
 
-/// The tags an image carries, as JSON, so a container `docker ps` only knows by id can be
-/// asked about by the name the image still has.
-pub fn image_tags_command(socket: &str, id: &str) -> Option<String> {
-    is_safe_name(id).then(|| {
+/// The names one container's image answers to.
+///
+/// `docker ps` prints an image id in place of a name once the name no longer resolves to the
+/// image the container runs — its tag has moved to a newer image — but the container still
+/// records the reference it was created with (`Config.Image`), which is what the update flow
+/// pulls. That comes first, then the tags the image still carries, for a container created from
+/// an id in the first place.
+pub fn image_name_command(socket: &str, container: &str) -> Option<String> {
+    is_safe_name(container).then(|| {
+        let docker = format!("docker{}", socket_flag(socket));
+        let id = shell_quote(container);
+        let created = shell_quote("{{.Config.Image}}");
+        let tags = shell_quote("{{json .RepoTags}}");
         format!(
-            "docker{} image inspect --format {} {}",
-            socket_flag(socket),
-            shell_quote("{{json .RepoTags}}"),
-            shell_quote(id)
+            "created=$({docker} inspect --format {created} {id}); \
+             printf '%s\\n' \"$created\"; \
+             {docker} image inspect --format {tags} \"$created\" 2>/dev/null || true"
         )
     })
+}
+
+/// The reference to pull from what [`image_name_command`] answers: the name the container was
+/// created with when that is one, else the first tag its image still carries.
+///
+/// A container whose image has neither records no name at all — its image was built locally and
+/// never tagged, or the tag is long gone — and a registry cannot be asked about an id.
+pub fn first_name(answer: &str) -> Option<String> {
+    let mut lines = answer.lines().map(str::trim).filter(|line| !line.is_empty());
+    let created = lines.next()?;
+    if is_pullable(created) {
+        return Some(created.to_owned());
+    }
+    first_tag(lines.next()?)
 }
 
 /// The first name in `docker image inspect`'s `RepoTags` answer, when the image has one.
@@ -1428,6 +1450,37 @@ mod tests {
             Some("docker update --restart no 'abc123'")
         );
         assert!(autostart_command(DEFAULT_SOCKET, "two words", Autostart::Always).is_none());
+    }
+
+    #[test]
+    fn a_containers_own_reference_is_found_before_its_images_tags() {
+        // The tag moved to a newer image, so `docker ps` only has the id — but the container
+        // still records the reference it was created with, and its image has no tag left.
+        assert_eq!(
+            first_name("local/app:latest\n[]").as_deref(),
+            Some("local/app:latest")
+        );
+        // Created from an id in the first place: the id is no reference, so the image's tags
+        // are the answer.
+        assert_eq!(
+            first_name("sha256:9f2c1b7d9e01\n[\"local/app:1.2\"]").as_deref(),
+            Some("local/app:1.2")
+        );
+        // Neither: a nameless image, and the lookup failed to say anything.
+        assert_eq!(first_name("sha256:9f2c1b7d9e01\nnull"), None);
+        assert_eq!(first_name("sha256:9f2c1b7d9e01\n"), None);
+        assert_eq!(first_name(""), None);
+    }
+
+    #[test]
+    fn the_name_lookup_asks_the_container_first() {
+        let command = image_name_command(DEFAULT_SOCKET, "abc123").expect("a command");
+        assert!(command.starts_with("created=$(docker inspect"), "{command}");
+        assert!(command.contains("'{{.Config.Image}}'"), "{command}");
+        assert!(command.contains("'abc123'"), "{command}");
+        assert!(command.contains("docker image inspect --format"), "{command}");
+        assert!(command.contains("2>/dev/null || true"), "{command}");
+        assert!(image_name_command(DEFAULT_SOCKET, "two words").is_none());
     }
 
     #[test]

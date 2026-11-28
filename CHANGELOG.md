@@ -64,13 +64,14 @@
 
 ### Fixed
 
-- **Check updates** works for a container whose image `docker ps` only knows by id
-  (`sha256:…`): built locally, created from an id, or untagged since. Pulling an id is refused by
-  the daemon — the "pull access denied for sha256:…" that stopped the whole check — so the pane
-  now asks `docker image inspect` for the names the image still has and pulls the first one, then
-  marks the container through that name. **Update** pulls and recreates from the same name, so the
-  container comes back tagged. One image the registry refuses no longer abandons the rest of the
-  queue either.
+- **Check updates** works for a container whose image `docker ps` only knows by id. That happens
+  once the name no longer resolves to the image the container runs — its tag has moved to a newer
+  image — and pulling the id is refused by the daemon: the "pull access denied for sha256:…" that
+  stopped the whole check. The pane now asks the container for the reference it was created with
+  (`docker inspect … '{{.Config.Image}}'`), which is exactly what the update flow pulls, falls
+  back to the tags the image still carries, and marks the container through the name it finds.
+  **Update** pulls and recreates from that name, so the container comes back tagged. One image the
+  registry refuses no longer abandons the rest of the queue either.
 - The check's toast says only what it is doing. A container that cannot be checked — its image has
   no name at all — is named in a **warning** afterwards, and a registry refusal is still an error;
   neither is announced before the check starts. Toasts gained a warning kind for problems that

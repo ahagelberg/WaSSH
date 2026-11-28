@@ -1094,16 +1094,16 @@ impl DockerManager {
                 self.resolve_queue.remove(0);
                 match outcome.error {
                     Some(error) => self.failed(TAGS_KEY, error),
-                    None => match model::first_tag(&outcome.stdout) {
-                        Some(tag) => {
-                            self.image_names.insert(id, tag.clone());
-                            if !self.pull_queue.contains(&tag) {
-                                self.pull_queue.push(tag);
+                    None => match model::first_name(&outcome.stdout) {
+                        Some(reference) => {
+                            self.image_names.insert(id, reference.clone());
+                            if !self.pull_queue.contains(&reference) {
+                                self.pull_queue.push(reference);
                             }
                         }
                         None => self.warn(format!(
-                            "Could not check {name}: its image ({image}) has no name to ask \
-                             the registry for."
+                            "Could not check {name}: no name is left for its image ({image}), \
+                             so there is nothing to ask the registry for."
                         )),
                     },
                 }
@@ -1114,8 +1114,8 @@ impl DockerManager {
             && !access.is_running(TAGS_KEY)
             && !access.is_running(PULL_KEY)
         {
-            let (_, _, image) = &self.resolve_queue[0];
-            match model::image_tags_command(&self.settings.socket, image) {
+            let (id, _, _) = &self.resolve_queue[0];
+            match model::image_name_command(&self.settings.socket, id) {
                 Some(command) => self.run(access, TAGS_KEY, &command),
                 None => {
                     self.resolve_queue.remove(0);
@@ -3708,17 +3708,19 @@ mod tests {
         pane.poll(&mut access);
         let (key, command) = access.commands.last().cloned().expect("the lookup runs");
         assert_eq!(key, TAGS_KEY);
-        assert!(command.starts_with("docker image inspect --format"), "{command}");
-        assert!(command.contains(untagged_id), "{command}");
+        assert!(command.starts_with("created=$(docker inspect"), "{command}");
+        assert!(command.contains("{{.Config.Image}}"), "{command}");
+        // The container still records the reference it was created with, even though the tag
+        // has since moved to a newer image (which is why `docker ps` only shows an id).
         access.finish(
             TAGS_KEY,
-            output(r#"["local/app:latest","local/app:1.2"]"#, Some(0)),
+            output("local/app:latest\n[]", Some(0)),
         );
         pane.poll(&mut access);
         assert_eq!(
             pane.image_names.get("def").map(String::as_str),
             Some("local/app:latest"),
-            "the first name is the one used"
+            "the name the container was created with is the one used"
         );
         // ...and the name is what gets pulled, so a newer one marks the container.
         let (key, command) = access.commands.last().cloned().expect("the pull runs");
@@ -3747,7 +3749,7 @@ mod tests {
         )];
         let mut access = Stub::default();
         pane.poll(&mut access);
-        access.finish(TAGS_KEY, output("null", Some(0)));
+        access.finish(TAGS_KEY, output("sha256:9f2c1b7d9e01aaaa\nnull", Some(0)));
         pane.poll(&mut access);
         assert!(pane.image_names.is_empty(), "nothing was found to pull");
         assert!(pane.pull_queue.is_empty(), "so nothing is pulled");
