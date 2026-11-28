@@ -64,6 +64,10 @@
 
 ### Fixed
 
+- A container with a newer image now offers **Update** where its own details are, instead of
+  only in its right-click menu and the **Update all** button in the header. The button appears
+  on the card that is marked as having an update, sits beside **Open shell**, and stays disabled
+  while an update is running; it runs the same inspect, pull and recreate as the other two.
 - The usage view keeps every number on screen. All seven breakdown bars take one length now —
   they used to end wherever each row's own text happened to stop, and the longest label pushed
   the last rows out of line. The number column is measured from the longest number it has to

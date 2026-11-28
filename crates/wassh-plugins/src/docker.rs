@@ -1699,6 +1699,7 @@ impl DockerManager {
         ui: &mut Ui,
         palette: &Palette,
         container: &Container,
+        has_update: bool,
     ) -> Option<RowEvent> {
         let mut event = None;
         ui.horizontal_wrapped(|ui| {
@@ -1729,6 +1730,20 @@ impl DockerManager {
                 self.shell = shell;
                 if small_button_enabled(ui, palette, "Open shell", true) {
                     event = Some(RowEvent::Shell(container.id.clone()));
+                }
+            }
+            if has_update {
+                // The row the badge and the menu already name, offered where the container's
+                // own details are, so updating one does not mean finding the header button.
+                let busy = !self.updating.is_empty();
+                if Button::new("Update")
+                    .compact()
+                    .primary()
+                    .enabled(!busy)
+                    .show(ui, palette)
+                    .clicked()
+                {
+                    event = Some(RowEvent::Update(container.id.clone()));
                 }
             }
         });
@@ -2610,7 +2625,7 @@ impl DockerManager {
                 // Everything above the panel is the row a click opens and closes.
                 header = ui.min_rect();
                 if open {
-                    event = self.card_body(ui, palette, access, container);
+                    event = self.card_body(ui, palette, access, container, has_update);
                 }
             });
         let rect = card.response.rect;
@@ -2647,6 +2662,7 @@ impl DockerManager {
         palette: &Palette,
         access: &mut dyn CommandAccess,
         container: &Container,
+        has_update: bool,
     ) -> Option<RowEvent> {
         let running = container.is_running();
         let mut switched = false;
@@ -2673,7 +2689,7 @@ impl DockerManager {
         ui.add_space(4.0);
         let mut event = None;
         match self.panel {
-            CardPanel::Details => event = self.card_details(ui, palette, container),
+            CardPanel::Details => event = self.card_details(ui, palette, container, has_update),
             CardPanel::Logs => self.card_logs(ui, palette, access),
             CardPanel::Stats => self.card_stats(ui, palette),
         }
@@ -2994,6 +3010,94 @@ mod tests {
         assert_eq!(
             pane.toasts.last().map(|(_, text)| text.as_str()),
             Some("Pruned unused volumes")
+        );
+    }
+
+    /// The events that click once at `pos`.
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    /// A container's details tab drawn twice to settle, then a third time with `events`: the
+    /// event it produced and the text it painted, with where it was painted.
+    fn paint_details(
+        pane: &mut DockerManager,
+        container: &Container,
+        has_update: bool,
+        events: Vec<egui::Event>,
+    ) -> (Option<RowEvent>, Vec<(egui::Rect, String)>) {
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let frame = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let output = ctx.run_ui(frame(Vec::new()), |ui| {
+                pane.card_details(ui, &palette, container, has_update);
+            });
+            output.drop_without_applying_deltas();
+        }
+        let mut event = None;
+        let mut output = ctx.run_ui(frame(events), |ui| {
+            event = pane.card_details(ui, &palette, container, has_update);
+        });
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        let texts = shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.visual_bounding_rect(),
+                    text.galley.text().to_owned(),
+                )),
+                _ => None,
+            })
+            .collect();
+        (event, texts)
+    }
+
+    #[test]
+    fn an_open_containers_details_offer_the_update_it_has() {
+        let mut pane = pane();
+        let containers = model::parse_containers(PS);
+        let container = &containers[0];
+        pane.panel = CardPanel::Details;
+        // The button is found by the text it paints, as a user finds it.
+        let (_, texts) = paint_details(&mut pane, container, true, Vec::new());
+        let at = texts
+            .iter()
+            .find(|(_, text)| text == "Update")
+            .map(|(rect, _)| rect.center())
+            .expect("a stale container offers Update in its details");
+        let (event, _) = paint_details(&mut pane, container, true, click_at(at));
+        assert!(
+            matches!(event, Some(RowEvent::Update(ref id)) if id == &container.id),
+            "the button did not ask for the update"
+        );
+        // Nothing new to install, no button to offer.
+        let (_, texts) = paint_details(&mut pane, container, false, Vec::new());
+        assert!(
+            !texts.iter().any(|(_, text)| text == "Update"),
+            "an up-to-date container offers no Update: {texts:?}"
         );
     }
 
