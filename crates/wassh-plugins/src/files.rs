@@ -536,6 +536,8 @@ pub struct Files {
     caption: (String, HeaderHealth),
     /// What the table measured for the listing on screen.
     table: TableCache,
+    /// The file drag the platform still reports is over the pane has already ended.
+    stale_drag: bool,
 }
 
 impl Default for Files {
@@ -565,6 +567,7 @@ impl Default for Files {
             picker_selected: Vec::new(),
             caption: (String::new(), HeaderHealth::Bad),
             table: TableCache::default(),
+            stale_drag: false,
         }
     }
 }
@@ -947,8 +950,18 @@ impl Plugin for Files {
                 intent = Some(Intent::Copy);
             }
         }
-        let dragging = ui.ctx().input(|input| !input.raw.hovered_files.is_empty());
-        if dragging && connected {
+        // A drag from the desktop owns the pointer, so no pointer input arrives while one
+        // is over the window; input arriving with files hovered means the drag ended and the
+        // platform never said so. It can lose that cancel, and egui would then report the
+        // files as hovered for the rest of the session, leaving the hint over the table.
+        let (hovering, pointer_input) = ui.ctx().input(|input| {
+            (
+                !input.raw.hovered_files.is_empty(),
+                input.events.iter().any(is_pointer_input),
+            )
+        });
+        self.stale_drag = hovering && (pointer_input || self.stale_drag);
+        if hovering && !self.stale_drag && connected {
             paint_drop_hint(ui, &palette, table_rect, &self.path);
         }
         self.transfers(ui, &palette, &transfers, access);
@@ -2911,6 +2924,21 @@ fn toolbar_separator(ui: &mut Ui, palette: &Palette) {
     ui.add_space(4.0);
 }
 
+/// Whether an event is the pointer being used.
+///
+/// A file drag in progress never sends one: the drag holds the pointer, so the pane sees no
+/// movement, no button and no wheel until it is over.
+fn is_pointer_input(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::PointerMoved(_)
+            | egui::Event::MouseMoved(_)
+            | egui::Event::PointerButton { .. }
+            | egui::Event::PointerGone
+            | egui::Event::MouseWheel { .. }
+    )
+}
+
 /// The reference's `.sftp-drop-hint`: a dashed box over the table while files
 /// are dragged in.
 fn paint_drop_hint(ui: &mut Ui, palette: &Palette, area: egui::Rect, path: &str) {
@@ -3809,6 +3837,42 @@ mod tests {
         assert!(
             painted.iter().any(|text| text.contains("into /home/dev")),
             "{painted:?}"
+        );
+    }
+
+    #[test]
+    fn a_drag_that_ends_without_a_word_leaves_no_hint() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(listing()),
+            ..FakeAccess::default()
+        };
+        let mut pointer = PointerHarness::new();
+        let hint = |texts: &[(String, egui::Pos2)]| {
+            texts
+                .iter()
+                .any(|(text, _)| text == "Drop files to upload")
+        };
+        assert!(
+            hint(&pointer.frame_with(&mut plugin, &mut access, Vec::new(), 1)),
+            "the hint shows a drag the pane is told about"
+        );
+        // Called off without a cancel: the next mouse move is the only word the pane gets,
+        // and without it the hint would cover the table for the rest of the session.
+        let moved = vec![egui::Event::PointerMoved(egui::Pos2::new(20.0, 20.0))];
+        assert!(
+            !hint(&pointer.frame_with(&mut plugin, &mut access, moved, 1)),
+            "a lost cancel must take the hint away"
+        );
+        assert!(
+            !hint(&pointer.frame_with(&mut plugin, &mut access, Vec::new(), 1)),
+            "the stale hover must not bring the hint back"
+        );
+        // A drag that really starts afterwards is shown again.
+        pointer.frame_with(&mut plugin, &mut access, Vec::new(), 0);
+        assert!(
+            hint(&pointer.frame_with(&mut plugin, &mut access, Vec::new(), 1)),
+            "a new drag shows the hint"
         );
     }
 

@@ -64,6 +64,11 @@
 
 ### Fixed
 
+- The file pane's drop hint no longer stays over the file table. A drag from the desktop that
+  is called off can leave the platform reporting files as hovered for the rest of the session,
+  and the hint, which covered the table, was drawn for as long as it did. A drag holds the
+  pointer for itself, so pointer input arriving while files are hovered now marks that hover as
+  over and the hint goes away; a new drag shows it again.
 - A chat is named by its first prompt, so the chat list no longer fills with "New chat". The
   model's digest of the conversation replaces it when it arrives — which it may not, and waiting
   for it used to leave every chat with the same placeholder. A title taken from a prompt is
