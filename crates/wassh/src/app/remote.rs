@@ -305,6 +305,8 @@ struct SideSession {
     content: Option<(String, u64, FileContent)>,
     error: Option<String>,
     transfer_status: Option<String>,
+    /// Whether the last write failed, so a caller is never told it landed when it did not.
+    transfer_failed: bool,
     forwards: HashMap<String, String>,
 }
 
@@ -321,6 +323,7 @@ impl SideSession {
             content: None,
             error: None,
             transfer_status: None,
+            transfer_failed: false,
             forwards: HashMap::new(),
         }
     }
@@ -367,6 +370,8 @@ impl SideSession {
         };
         let what = std::mem::replace(&mut job.what, FileWhat::Write(String::new()));
         self.file = None;
+        // A write is confirmed by its own answer, never by a line left over from another.
+        let wrote = matches!(what, FileWhat::Write(_));
         match (outcome, what) {
             (Ok(wassh_ssh::SftpOutcome::Listed(entries)), FileWhat::Listing(path)) => {
                 self.listing = Some(SftpListing {
@@ -394,11 +399,13 @@ impl SideSession {
             (Ok(_), FileWhat::Write(path)) => {
                 self.transfer_status = Some(format!("Wrote {path}."));
                 self.error = None;
+                self.transfer_failed = false;
             }
             (Ok(_), _) => {}
             (Err(problem), _) => {
                 self.transfer_status = Some(problem.clone());
                 self.error = Some(problem);
+                self.transfer_failed = wrote;
             }
         }
     }
@@ -411,6 +418,9 @@ impl SideSession {
             .is_some_and(|job| same_request(&job.what, &what))
         {
             return;
+        }
+        if matches!(what, FileWhat::Write(_)) {
+            self.transfer_failed = false;
         }
         self.file = Some(FileJob {
             what,
@@ -554,6 +564,10 @@ impl SftpAccess for SideSession {
 
     fn transfer_status(&self) -> Option<&str> {
         self.transfer_status.as_deref()
+    }
+
+    fn transfer_failed(&self) -> bool {
+        self.transfer_failed
     }
 
     fn report_problem(&mut self, message: &str) {

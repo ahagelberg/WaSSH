@@ -2310,32 +2310,43 @@ maxChars (cap {}) if the rest matters.]",
                 if busy {
                     return false;
                 }
-                let status = session
-                    .as_ref()
-                    .and_then(|access| access.transfer_status().map(str::to_owned))
-                    .unwrap_or_default();
-                let lower = status.to_lowercase();
-                let failed =
-                    lower.contains("fail") || lower.contains("denied") || lower.contains("error");
-                match note {
-                    Some(note) => {
-                        let body = if failed {
-                            format!("{note}\n\n[upload failed: {status}]")
-                        } else {
-                            note
-                        };
-                        Ready::Settle(format!("edit {target}"), body, failed)
-                    }
-                    None => Ready::Settle(
+                // A write into a directory that is not there fails without a result line, so
+                // the line alone would read as a file that landed. The pane knows the verdict;
+                // ask it and say why, whichever way it went.
+                let (failed, status, error) = match session.as_ref() {
+                    Some(access) => (
+                        access.transfer_failed(),
+                        access.transfer_status().map(str::to_owned),
+                        access.error().map(str::to_owned),
+                    ),
+                    None => (true, None, None),
+                };
+                let status = status.unwrap_or_default();
+                let reason = if status.is_empty() {
+                    error.unwrap_or_else(|| "nothing is known about what it did.".to_owned())
+                } else {
+                    status.clone()
+                };
+                match (note, failed) {
+                    (Some(note), true) => Ready::Settle(
+                        format!("edit {target}"),
+                        format!("{note}\n\n[the edit did not land: {reason}]"),
+                        true,
+                    ),
+                    (Some(note), false) => Ready::Settle(format!("edit {target}"), note, false),
+                    (None, true) => Ready::Settle(
+                        format!("write {target}"),
+                        format!("{target} was not written: {reason}"),
+                        true,
+                    ),
+                    (None, false) => Ready::Settle(
                         format!("write {target}"),
                         if status.is_empty() {
                             format!("Wrote {target}.")
-                        } else if failed {
-                            status
                         } else {
                             format!("Wrote {target}. {status}")
                         },
-                        failed,
+                        false,
                     ),
                 }
             }
@@ -8352,6 +8363,8 @@ mod tests {
         writes: Vec<(String, Vec<u8>)>,
         transferring: bool,
         status: Option<String>,
+        /// What the host says when a write cannot land, as a missing directory makes it.
+        write_error: Option<String>,
     }
 
     impl crate::files::SftpAccess for FakeSession {
@@ -8367,7 +8380,7 @@ mod tests {
             false
         }
         fn error(&self) -> Option<&str> {
-            None
+            self.write_error.as_deref()
         }
         fn upload(&mut self, local: &str, remote: &str) {
             let body = std::fs::read_to_string(local).unwrap_or_default();
@@ -8378,7 +8391,9 @@ mod tests {
 
         fn write_file(&mut self, remote: &str, content: Vec<u8>) {
             self.writes.push((remote.to_owned(), content));
-            self.status = Some(format!("Uploaded {remote}"));
+            if self.write_error.is_none() {
+                self.status = Some(format!("Uploaded {remote}"));
+            }
             self.transferring = false;
         }
         fn download(&mut self, _remote: &str, _local: &str) {}
@@ -8387,6 +8402,9 @@ mod tests {
         }
         fn transfer_status(&self) -> Option<&str> {
             self.status.as_deref()
+        }
+        fn transfer_failed(&self) -> bool {
+            self.write_error.is_some()
         }
         fn report_problem(&mut self, message: &str) {
             self.status = Some(message.to_owned());
@@ -8504,6 +8522,87 @@ mod tests {
             Some(Turn::Tool { output, .. }) => output.clone(),
             other => panic!("expected a tool turn, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_write_that_did_not_land_is_not_reported_as_written() {
+        // A path whose directory does not exist: the host refuses the write and leaves no
+        // result line, so the model used to be told "Wrote …" for a file that was never there.
+        let mut agent = Agent::new();
+        agent.allow_all = true;
+        agent.cwd = "/srv/app".to_owned();
+        let mut fake = FakeSession {
+            write_error: Some("writing /srv/app/missing/x.txt: no such file".to_owned()),
+            ..FakeSession::default()
+        };
+        fake.answers.insert(
+            PROBE_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "no\n".to_owned(),
+                stderr: String::new(),
+                code: Some(0),
+            },
+        );
+        when_offered(&mut agent, TOOL_REMOTE_WRITE);
+        let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+        agent.begin_tool(
+            ApiToolCall {
+                id: "c1".to_owned(),
+                name: TOOL_REMOTE_WRITE.to_owned(),
+                arguments: r#"{"path":"/srv/app/missing/x.txt","content":"x"}"#.to_owned(),
+            },
+            &mut session,
+        );
+        agent.poll(&mut session);
+        agent.poll(&mut session);
+        let Some(Turn::Tool {
+            output, failed, ..
+        }) = agent.turns.last()
+        else {
+            panic!("expected a tool turn, got {:?}", agent.turns.last());
+        };
+        assert!(failed, "a write that did not land reads as done: {output}");
+        assert!(
+            output.contains("was not written") && output.contains("no such file"),
+            "{output}"
+        );
+        assert!(!output.contains("Wrote "), "{output}");
+    }
+
+    #[test]
+    fn a_write_that_landed_is_reported_as_written() {
+        let mut agent = Agent::new();
+        agent.allow_all = true;
+        agent.cwd = "/srv/app".to_owned();
+        let mut fake = FakeSession::default();
+        fake.answers.insert(
+            PROBE_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "no\n".to_owned(),
+                stderr: String::new(),
+                code: Some(0),
+            },
+        );
+        when_offered(&mut agent, TOOL_REMOTE_WRITE);
+        let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+        agent.begin_tool(
+            ApiToolCall {
+                id: "c1".to_owned(),
+                name: TOOL_REMOTE_WRITE.to_owned(),
+                arguments: r#"{"path":"/srv/app/x.txt","content":"x"}"#.to_owned(),
+            },
+            &mut session,
+        );
+        agent.poll(&mut session);
+        agent.poll(&mut session);
+        let Some(Turn::Tool {
+            output, failed, ..
+        }) = agent.turns.last()
+        else {
+            panic!("expected a tool turn, got {:?}", agent.turns.last());
+        };
+        assert!(!failed, "failed={failed} output={output:?}");
+        assert!(output.contains("Wrote /srv/app/x.txt"), "{output}");
     }
 
     #[test]

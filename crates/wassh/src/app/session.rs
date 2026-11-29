@@ -1445,6 +1445,7 @@ impl SessionEntry {
         self.files.active = Some((next.direction, next.path.clone()));
         self.files.job = Some(FileJob::Transfer { done: next.done });
         self.files.error = None;
+        self.files.transfer_failed = false;
     }
 
     /// Fetch a tree and pack it, instead of reloading the listing afterwards.
@@ -1475,6 +1476,7 @@ impl SessionEntry {
         self.adopt_job(job);
         self.files.job = Some(FileJob::Action { done });
         self.files.forget_content();
+        self.files.transfer_failed = false;
     }
 
     fn start_file_request(&mut self, path: &str) {
@@ -2543,6 +2545,9 @@ struct RemoteFiles {
     error: Option<String>,
     /// Result line of the last finished transfer or change.
     status: Option<String>,
+    /// Whether that transfer or change failed, so a caller is never told a write landed
+    /// when it did not.
+    transfer_failed: bool,
     /// Absolute login directory, once resolved.
     resolved: Option<String>,
     /// Path, read limit and prefix of the file the viewer last read, so the pane does not
@@ -2605,6 +2610,7 @@ impl RemoteFiles {
         self.listing_stop = None;
         if self.pending.take().is_some() {
             self.error = Some(reason.to_owned());
+            self.transfer_failed = true;
         }
         self.job = None;
         self.pack = None;
@@ -2813,6 +2819,7 @@ impl RemoteFiles {
             Ok(Ok(outcome)) => {
                 let job = self.job.take();
                 self.error = None;
+                self.transfer_failed = false;
                 match (outcome, job) {
                     (wassh_ssh::SftpOutcome::RealPath(path), _) => {
                         self.resolved = Some(path);
@@ -2875,6 +2882,7 @@ impl RemoteFiles {
             }
             Ok(Err(error)) => {
                 self.error = Some(error);
+                self.transfer_failed = true;
                 if self.active.is_some() {
                     self.record();
                     // Keep the request so the pane can resume it.
@@ -2901,6 +2909,7 @@ impl RemoteFiles {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.error = Some("the file operation ended without a response".to_owned());
+                self.transfer_failed = true;
                 self.job = None;
                 None
             }
@@ -2970,6 +2979,7 @@ impl RemoteFiles {
 
     fn finish_cancelled(&mut self) {
         let direction = self.active.as_ref().map(|(direction, _)| *direction);
+        self.transfer_failed = true;
         if self.pack.is_none()
             && let Some(FileJob::Zip { dir, .. }) = &self.job
         {
@@ -3083,6 +3093,10 @@ impl wassh_plugins::SftpAccess for SessionEntry {
 
     fn transfer_status(&self) -> Option<&str> {
         self.files.status.as_deref()
+    }
+
+    fn transfer_failed(&self) -> bool {
+        self.files.transfer_failed
     }
 
     fn report_problem(&mut self, message: &str) {
@@ -4547,6 +4561,40 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
         }
         let _ = std::fs::remove_dir_all(empty_archive.parent().expect("a parent"));
+    }
+
+    #[test]
+    fn a_write_into_a_missing_directory_did_not_land() {
+        use wassh_plugins::SftpAccess as _;
+        // The file the agent asked for has no directory to go in: the host refuses it and
+        // the pane is left without a result line, so the verdict has to come from the
+        // failure itself.
+        let dir = temp_dir("write-missing");
+        let target = dir.join("missing").join("x.txt");
+        let mut entry = local_entry("t-local-write-missing");
+        entry.write_file(&target.to_string_lossy(), b"hello".to_vec());
+        settle(&mut entry);
+        assert!(!entry.is_transferring(), "the write is over");
+        assert!(entry.transfer_failed(), "a write that did not land reads as done");
+        assert!(
+            entry.error().is_some_and(|error| !error.is_empty()),
+            "the reason it failed was lost"
+        );
+        assert!(!target.exists(), "the file is not there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_that_landed_carries_no_failure() {
+        use wassh_plugins::SftpAccess as _;
+        let dir = temp_dir("write-landed");
+        let target = dir.join("x.txt");
+        let mut entry = local_entry("t-local-write-landed");
+        entry.write_file(&target.to_string_lossy(), b"hello".to_vec());
+        settle(&mut entry);
+        assert!(!entry.transfer_failed(), "a good write failed");
+        assert_eq!(std::fs::read(&target).expect("written"), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

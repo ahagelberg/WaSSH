@@ -2938,6 +2938,9 @@ mod tests {
         fn transfer_status(&self) -> Option<&str> {
             None
         }
+        fn transfer_failed(&self) -> bool {
+            false
+        }
         fn report_problem(&mut self, _message: &str) {}
         fn resolve(&mut self, path: &str) -> Option<String> {
             Some(path.to_owned())

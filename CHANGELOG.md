@@ -64,6 +64,12 @@
 
 ### Fixed
 
+- A write the agent asked for can no longer report success without writing anything. SFTP leaves
+  no result line when it refuses a write — a path whose directory does not exist, a full disk, a
+  stopped transfer — and the agent read the empty line as done and told the model
+  `Wrote /path.` for a file that was never there. The file access now says outright whether the
+  last transfer failed, for both an SSH tab and another saved host, and the tool answer is
+  `… was not written: writing /path: No such file or directory` with the call marked failed.
 - The file pane's drop hint no longer stays over the file table. A drag from the desktop that
   is called off can leave the platform reporting files as hovered for the rest of the session,
   and the hint, which covered the table, was drawn for as long as it did. A drag holds the

@@ -88,6 +88,12 @@ pub trait SftpAccess {
     /// The result line of the last finished transfer.
     fn transfer_status(&self) -> Option<&str>;
 
+    /// Whether the last finished transfer failed.
+    ///
+    /// A result line is not a verdict: "No such file or directory" is one, and it is not a file
+    /// that was written. A caller that must not report a silent success asks this.
+    fn transfer_failed(&self) -> bool;
+
     /// Record a problem the browser found before it could start a request.
     fn report_problem(&mut self, message: &str);
 
@@ -3355,6 +3361,10 @@ mod tests {
 
         fn transfer_status(&self) -> Option<&str> {
             self.transfer.as_deref()
+        }
+
+        fn transfer_failed(&self) -> bool {
+            false
         }
 
         fn report_problem(&mut self, message: &str) {
