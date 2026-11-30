@@ -1,173 +1,61 @@
 # Changelog
 
-## [Unreleased]
+## [2.0.22] - 2026-11-30
 
 ### Added
 
-- A run that writes files and checks nothing is asked to check them. "Done" used to be
-  accepted as long as the model said it: a chat could edit five files, never build them, and
-  stop. When a run has written through a file tool and no build, test or linter ran in it, the
-  agent adds one notice and asks for the check — or for a plain reason none applies — once per
-  run, so a run that changed nothing is never asked and a run cannot loop on it.
-- A command no rule covers is put to the chat's own model before the user, so the common case
-  of "nothing matches this pattern" stops costing an interruption. **Let the model vet uncommon
-  commands** on the host turns it on; the model is told the command, the host and the directory
-  — never the conversation, never a tool result, never the files — so nothing a host printed can
-  argue for it. Only the single word `allow` keeps the card away; a refusal, a hedge, a timeout
-  or a failure all leave the question in front of the user, and an answer is remembered for the
-  rest of the session so the same command is not judged twice. Off by default.
-- A command the chat runs on this computer is confined to the working tree. Being allowed to
-  run used to mean being allowed to write anywhere, so an approved `cargo build` could still
-  empty `~/.config`; on Linux the kernel now holds the command to the working tree, the chat's
-  scratch directory and the temporary directories, and a write anywhere else fails with EACCES
-  where the command and the model can see it. Reads stay open — the policy already refuses the
-  secrets — because a build reads `/usr`, `/etc` and its whole dependency tree. Where the
-  kernel has no Landlock the result says the command ran unconfined instead of claiming a
-  guarantee it cannot keep.
-- **Usage** also says which tools the chat actually called, how many of the schemas it
-  carried were never called, and lists the busiest tools, so a chat's tool cost can be read
-  rather than guessed at.
-- A sub-agent can be given just the tools its task needs and stops after twelve rounds, so a
-  delegated search cannot spend the chat's budget on a hunt nobody asked for.
-- The few tools with parameters that are easy to get wrong show a real call as an example,
-  and the standing guidance repeats itself less.
-- A read that stops early says where it stopped and takes an offset to continue, so a large
-  file arrives in pieces the model asks for instead of being cut off silently.
-- The standing part of an AI chat's prompt is sent as its own cacheable block, and only what
-  changes as the chat works — the directory, the loaded tools, the map — follows it. A long
-  chat pays once for the instructions instead of on every round.
-- Prompt caching on Anthropic-compatible providers: the system prompt and the toolset carry a
-  cache breakpoint, and the newest message carries one more, so every round of a run reads the
-  prefix the round before it already paid for. OpenAI-compatible endpoints cache on their own.
-  The Usage view now says how much of the input came from the provider's cache.
-- Token usage for every AI chat, counted as the requests are answered rather than read back from
-  the transcript, so compacting a chat keeps its cost. **Usage** on the chat header opens the
-  totals, what the input carried (system prompt, tool definitions, your prompts, earlier answers,
-  tool results), what the answer spent on text and on tool calls, and a line per request. The
-  numbers come from the provider; when it reports none they are estimated from the text.
-- The agent loads the tools a task needs instead of carrying every schema. `search_tools` finds
-  them by what the work is ("host file", "docker", "terminal"); the few it loads are sent as
-  tools of the turn, and a tool the chat stops using is released again after four turns.
-  Everything else the host allows stays callable from inside `run_script`. **Tools** on the chat
-  header lists what is loaded, drops one on request, and holds the environment map's controls.
-- A script's tool calls now run several at a time (up to eight), on commands of their own, so a
-  program that fires a batch at once really does. Prompts a call has to ask for stay in one queue.
-- Mount a folder from a saved host as a local drive: pick the host, the folder and a drive letter
-  or an empty directory, and it opens in Explorer like any other disk, through the same jump hosts
-  and credentials the session uses. A mount reconnects on its own while it stays mounted — per host
-  you can decide whether it gives up — and remembered mounts come back with **Remount**. Needs
-  WinFsp, which the pane offers to install; Windows only for now.
-- Ask once or for the whole session: the card that asks about a script running past its default
-  20 seconds now offers **Always allow this session** beside **Allow once** and **Deny**, so a chat
-  that keeps running long builds stops asking. The answer lasts until the session ends, and the
-  chat's sub-agents follow it.
+- Mount a folder from a saved host as a local drive. Pick the host, the folder and a drive letter,
+  and the folder opens in Explorer like any other disk — the same login and the same jump hosts as a
+  session. A mounted drive reconnects by itself when the connection drops, and **Remount** brings
+  back one you closed. Windows only, and it needs WinFsp, which the pane offers to install.
+- **Usage** on an AI chat's header shows what the chat has spent: tokens for your prompts, the
+  instructions, the tools, the answers and the tool results, how much of it the provider served
+  from its cache, which tools the chat actually called, and a chart of the running total.
+- The agent fetches the tools a task needs instead of carrying all of them every time, so a long
+  chat costs less. **Tools** on the chat header shows what is loaded, lets you drop one, and holds
+  the environment map's controls.
+- A script that needs longer than the 20 seconds it gets can ask for more, with **Allow once**,
+  **Always allow this session** and **Deny**.
+- A long file read stops with a note of where it stopped and can be asked to continue, so a large
+  file arrives in pieces instead of being cut off without a word.
+- Let the model vet uncommon commands, per host and off by default: a command no saved rule covers
+  is put to the chat's own model before it interrupts you.
 
 ### Fixed
 
-- A write the agent asked for can no longer report success without writing anything. SFTP leaves
-  no result line when it refuses a write — a path whose directory does not exist, a full disk, a
-  stopped transfer — and the agent read the empty line as done and told the model
-  `Wrote /path.` for a file that was never there. The file access now says outright whether the
-  last transfer failed, for both an SSH tab and another saved host, and the tool answer is
-  `… was not written: writing /path: No such file or directory` with the call marked failed.
-- The file pane's drop hint no longer stays over the file table. A drag from the desktop that
-  is called off can leave the platform reporting files as hovered for the rest of the session,
-  and the hint, which covered the table, was drawn for as long as it did. A drag holds the
-  pointer for itself, so pointer input arriving while files are hovered now marks that hover as
-  over and the hint goes away; a new drag shows it again.
-- A chat is named by its first prompt, so the chat list no longer fills with "New chat". The
-  model's digest of the conversation replaces it when it arrives — which it may not, and waiting
-  for it used to leave every chat with the same placeholder. A title taken from a prompt is
-  flattened to one line and shortened, and a chat with nothing said yet still says "New chat".
-- A chat's title can be changed: **Rename** on any row of the chat list opens a field holding the
-  current name, and **Save** or Enter keeps it while Escape or **Cancel** puts the old one back. A
-  name of the user's is no longer replaced by a digest afterwards.
-- The chat list shows the chat the pane is in. It used to draw only the chats that had been
-  filed, and a chat is filed when it is left — so a chat still open, or one whose run kept it
-  from being filed, was missing from the list until the user opened another chat and came back.
-  The open chat is now the first row, being the newest, and opening it simply returns to the
-  conversation instead of filing a copy.
-- **Check updates** works for a container whose image `docker ps` only knows by id. That happens
-  once the name no longer resolves to the image the container runs — its tag has moved to a newer
-  image — and pulling the id is refused by the daemon: the "pull access denied for sha256:…" that
-  stopped the whole check. The pane now asks the container for the reference it was created with
-  (`docker inspect … '{{.Config.Image}}'`), which is exactly what the update flow pulls, falls
-  back to the tags the image still carries, and marks the container through the name it finds.
-  **Update** pulls and recreates from that name, so the container comes back tagged. One image the
-  registry refuses no longer abandons the rest of the queue either.
-- The check's toast says only what it is doing. A container that cannot be checked — its image has
-  no name at all — is named in a **warning** afterwards, and a registry refusal is still an error;
-  neither is announced before the check starts. Toasts gained a warning kind for problems that
-  are not failures.
-- A container with a newer image now offers **Update** where its own details are, instead of
-  only in its right-click menu and the **Update all** button in the header. The button appears
-  on the card that is marked as having an update, sits beside **Open shell**, and stays disabled
-  while an update is running; it runs the same inspect, pull and recreate as the other two.
-- The usage view keeps every number on screen. All seven breakdown bars take one length now —
-  they used to end wherever each row's own text happened to stop, and the longest label pushed
-  the last rows out of line. The number column is measured from the longest number it has to
-  hold, the rows are laid out inside the pane's width less room for the scroll bar, and a name
-  too long for its column is cut with an ellipsis instead of stretching the row.
-- The usage chart is one stack, not six graphs. It shows tokens accumulated over the chat, so
-  each band is what its part has spent so far, the top of the chart is the running total of
-  input and output, and the line never falls. A chat of thousands of requests is summed into
-  the columns it is drawn in, so every request still counts and the last column is the true
-  total.
-- What a command may do is decided from what it does, not from how it is spelled. A saved
-  pattern like `git status*` used to cover `git status && rm -rf /`, because the whole line was
-  compared as text; each command of a line is now read on its own and matched on its own, its
-  paths are resolved, and a command substitution, a heredoc or an interpreter whose arguments
-  decide at run time asks instead of being trusted. A command that only reads runs; a write
-  outside the working directory asks; a write into a system directory is refused; and nothing —
-  no rule, no "allow everything this session" — opens `~/.ssh`, `~/.aws`, `~/.kube`, a `.env`
-  file or a private key. The same zones judge the file tools before they run, and each card that
-  asks now says why it asked.
-- Loaded scopes are released again once the conversation stops using them. After four user
-  turns with no call from a scope, it and anything it nests go back to the loadable list and a
-  note says so; the model sees it among the scopes it can load. Before this, a scope loaded
-  once stayed in every request for the rest of the chat.
-- A chat that is compacted twice keeps both summaries: each compaction adds a section instead of
-  rewriting the one before it, so detail a later question needs is not summarised away, and the
-  oldest whole section is dropped only when the fourth arrives.
-- Results the chat has already worked through no longer weigh on every later request. Once the
-  conversation passes a quarter of the model's context window, results older than the last two
-  answered turns are replaced by a line naming the call and how much it answered; the transcript
-  keeps them whole, so nothing the user reads is lost. A short chat keeps its results as they
-  came, because rewriting a cached message costs more than the clearing saves.
-- Keep every pane working when a session comes back. Whatever a pane had asked the old connection
-  for belonged to a channel that went away with it: the app now fails the commands and file
-  requests it was still carrying and forgets its forwards and the login directory, so a pane
-  asking again gets a fresh one and a pane that was waiting is told the request failed. An AI chat
-  answers a call that was waiting on the shell — a command, a file read, a listing, a transfer or
-  the terminal — with "The session closed before this finished…" and carries on, instead of
-  looking busy for ever.
-- Reconnect the MQTT analyser when its tab comes back. The broker connection runs through the SSH
-  session, so a dropped session left the pane holding a listener and a client that no longer
-  existed: it showed "Disconnected" and stayed there, and even the header's Reconnect kept dialling
-  the dead channel. The pane now lets go of both when the session goes away and asks for a fresh
-  one when it returns, whether or not its tab is on screen.
-- Show the user name while it is typed at the login prompt. A host with no user name set asks
-  for one in the terminal, and the answer was kept off the screen the way a password is, so it
-  looked as if nothing was being typed. The name now appears as you type and backspace erases it;
-  the password is still hidden.
-- Clean up the temporary files the agent's commands leave on the host. Scratch work a chat asked
-  for — a `mktemp` directory, a tree it unpacked and never removed — was written straight into
-  `/tmp` and stayed there, filling the host's disk, and a run that was cut short never got to
-  remove it. Every command now has `TMPDIR`, `TMP` and `TEMP` pointing at one directory of the
-  chat's own, `/tmp/wassh-ai/<id>`, which is emptied before the chat's next step runs, and
-  directories a killed run left behind are swept once they have gone a day untouched. The agent
-  is told to keep scratch files there and to leave nothing behind in `/tmp` or the project tree.
+- Removing a mounted drive no longer crashes the app. Taking a drive away used to freeze the window
+  for as long as the remote side took to answer — long enough for Windows to take the graphics
+  device away, and the app died with it. The drive now goes first and the window keeps running; if
+  the graphics device is ever lost, the reason is reported instead of a bare crash.
+- A long AI chat no longer stutters. Every frame used to rewrite the whole conversation to disk and
+  lay out every message again; now only what changed is written, and each message is laid out once.
+- The Mounts pane appears in the plugin list and in Options like every other plugin, and a narrow
+  window scrolls the plugin strip instead of hiding the buttons that do not fit.
+- A write the agent asked for can no longer be reported as done when nothing was written: a
+  refused transfer now tells the agent the file was not written, and why.
+- Commands are judged by what they do, not by how they are spelled. A saved rule for `git status`
+  no longer covers `git status && rm -rf /`, each command on a line is read on its own, and nothing
+  opens your SSH keys, cloud credentials or `.env` files.
+- On Linux, a command the agent runs can write only inside the working tree, its own scratch folder
+  and the temporary folders.
+- The login prompt shows the user name as you type it; the password stays hidden.
+- A chat is named after its first prompt instead of "New chat", can be renamed, and the chat list
+  shows the chat you are in.
+- **Update** on a container works when its image is known only by id, and the button now sits on the
+  container's own card.
+- The usage chart is one running total, not six separate graphs.
+- The agent cleans up the temporary files its commands leave on the host.
+- Panes recover when a session reconnects: requests made on the old connection fail visibly instead
+  of hanging, and the MQTT analyser reconnects with its tab.
+- A file drag that is called off no longer leaves its hint over the file table.
 
 ### Changed
 
-- Keep every tab's AI chat running while you are somewhere else. A run only advanced while its
-  pane was on screen, so a chat left in a background tab waited at its next tool call until you
-  came back to it — and only one tab could be working at a time. Each chat now moves on by
-  itself, tools and all, on its own host, so several tabs can run agents at once.
-- Name the tools a script used, not just how many calls it made: a script card now carries the same
-  coloured tags a direct call gets (SSH, Remote filesystem, Search and so on), one per kind of tool
-  in the order they were first used, and any past the first three are counted (“+2”). A card too
-  narrow for the tags keeps its call count and drops them.
+- Every tab's AI chat keeps working in the background, so several tabs can run the agent at once.
+- A run that changes files now builds or tests them before calling the work done.
+- A script card names the tools the script used, not just how many calls it made.
+- Long chats cost less: the part of the conversation that never changes is cached by the provider
+  instead of being paid for on every round.
 
 ## [2.0.21] - 2026-11-24
 
