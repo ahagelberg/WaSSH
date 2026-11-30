@@ -2238,6 +2238,21 @@ impl Shell {
             .paste_deadline
             .is_some_and(|deadline| deadline > std::time::Instant::now());
         let inputs = wassh_ui::collect_terminal_input(ctx, paste_pending);
+        // Escape ends a pane drag; that press is not typing for the shell.
+        let inputs: Vec<wassh_ui::TerminalInput> = if self.dock_drag.is_some() {
+            inputs
+                .into_iter()
+                .filter(|input| {
+                    !matches!(
+                        input,
+                        wassh_ui::TerminalInput::Key(stroke)
+                            if matches!(stroke.key, wassh_term::Key::Escape)
+                    )
+                })
+                .collect()
+        } else {
+            inputs
+        };
         if inputs
             .iter()
             .any(|input| matches!(input, wassh_ui::TerminalInput::Paste(_)))
@@ -2642,11 +2657,15 @@ impl Shell {
             });
 
         if let Some(plugin_id) = output.dragging {
-            // Dragging a button carries the plugin to wherever it is dropped.
-            self.dock_drag = Some(wassh_ui::DockDrag {
-                plugin_id,
-                from_pane: false,
-            });
+            // Dragging a button carries the plugin to wherever it is dropped — unless
+            // Escape already called this drag off, which lasts until the pointer is let go.
+            if !self.dock_drag.as_ref().is_some_and(|drag| drag.cancelled) {
+                self.dock_drag = Some(wassh_ui::DockDrag {
+                    plugin_id,
+                    from_pane: false,
+                    cancelled: false,
+                });
+            }
             return;
         }
         let Some(plugin_id) = output.clicked else {
@@ -3382,6 +3401,11 @@ impl eframe::App for Shell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         LAST_FRAME_MS.store(elapsed_ms(), std::sync::atomic::Ordering::Relaxed);
+        // A pane drag lasts as long as the pointer is held: letting go ends it, even when the
+        // docks were not on screen to see the release.
+        if self.dock_drag.is_some() && !ui.input(|input| input.pointer.any_down()) {
+            self.dock_drag = None;
+        }
         self.frame(ui);
         if self.perf_probe {
             // The probe measures frames, not idle time: keep them coming.

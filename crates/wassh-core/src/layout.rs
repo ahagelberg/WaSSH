@@ -463,6 +463,9 @@ impl TabPluginLayout {
     }
 
     /// Split the pane showing `target` and put `plugin_id` on `zone`.
+    ///
+    /// A split that runs along the dock's own axis halves the two panes, so the dock grows
+    /// by [`DOCK_GROW_STEP_PX`] the way docking beside an existing pane does.
     pub fn split_leaf(&mut self, target: &str, zone: LeafZone, plugin_id: &str) {
         if target == plugin_id {
             return;
@@ -483,6 +486,11 @@ impl TabPluginLayout {
                     zone,
                 )
             });
+            let along_axis = edge.is_vertical() == (zone.direction() == SplitDirection::Row);
+            if along_axis {
+                let size = self.size(edge) + DOCK_GROW_STEP_PX;
+                self.set_size(edge, size);
+            }
             return;
         }
         if let Some(node) = &self.overlay
@@ -659,6 +667,32 @@ mod tests {
             }
             other => panic!("expected a split, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_split_along_the_docks_axis_makes_it_wider_or_taller() {
+        // Two panes side by side in a right dock halve its width, so the dock grows.
+        let mut layout = TabPluginLayout::empty();
+        layout.dock_on_edge("sftp", DockEdge::Right, None);
+        let width = layout.right_width_px;
+        layout.split_leaf("sftp", LeafZone::Bottom, "scratchpad");
+        assert_eq!(layout.right_width_px, width, "a stacked pair keeps the width");
+        layout.split_leaf("sftp", LeafZone::Right, "monitor");
+        assert_eq!(layout.right_width_px, width + DOCK_GROW_STEP_PX);
+
+        // The same the other way round: a bottom dock grows when its panes stack.
+        let mut layout = TabPluginLayout::empty();
+        layout.dock_on_edge("sftp", DockEdge::Bottom, None);
+        let height = layout.bottom_height_px;
+        assert_eq!(
+            layout.plugin_ids(),
+            vec!["sftp".to_owned()],
+            "the dock starts with one pane"
+        );
+        layout.split_leaf("sftp", LeafZone::Right, "monitor");
+        assert_eq!(layout.bottom_height_px, height, "a side-by-side pair keeps the height");
+        layout.split_leaf("sftp", LeafZone::Bottom, "scratchpad");
+        assert_eq!(layout.bottom_height_px, height + DOCK_GROW_STEP_PX);
     }
 
     #[test]

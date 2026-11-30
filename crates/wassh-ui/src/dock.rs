@@ -6,9 +6,10 @@
 
 use egui::{Align2, CursorIcon, FontId, Rect, Sense, Ui, UiBuilder, Vec2};
 use wassh_core::{
-    clamp_dock_extent, clamp_split_ratio, colors, DockEdge, LayoutNode, Palette, SplitDirection,
-    TabPluginLayout, DOCK_DEFAULT_HEIGHT_PX, DOCK_DEFAULT_WIDTH_PX, INNER_DROP_BAND_PX,
-    MIN_DOCK_SIZE_PX, MIN_TERMINAL_WIDTH_PX, OUTER_DROP_BAND_PX, SPLITTER_SIZE_PX,
+    clamp_dock_extent, clamp_split_ratio, colors, DockEdge, LayoutNode, LeafZone, Palette,
+    SplitDirection, TabPluginLayout, DOCK_DEFAULT_HEIGHT_PX, DOCK_DEFAULT_WIDTH_PX,
+    INNER_DROP_BAND_PX, MIN_DOCK_SIZE_PX, MIN_TERMINAL_WIDTH_PX, OUTER_DROP_BAND_PX,
+    SPLITTER_SIZE_PX,
 };
 
 use crate::terminal_view::to_color32;
@@ -51,17 +52,82 @@ pub struct DockDrag {
     pub plugin_id: String,
     /// True when the drag started on a pane header rather than the toolbar.
     pub from_pane: bool,
+    /// Escape called the drag off: nothing is dropped, and the source may not start it
+    /// again until the pointer is let go.
+    pub cancelled: bool,
 }
 
 /// Where a dragged pane would land.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DockTarget {
     /// A dock's outer side, further from the terminal than anything already there.
     Outer(DockEdge),
     /// A dock's inner side, next to the terminal.
     Inner(DockEdge),
+    /// One half of an open pane: the dragged pane takes it, the pane it landed on keeps
+    /// the other half.
+    Pane {
+        /// Plugin whose pane was dropped on.
+        plugin_id: String,
+        /// Half the dragged pane takes.
+        zone: LeafZone,
+    },
     /// Floating above the terminal.
     Overlay,
+}
+
+/// Where `pointer` would put the pane dragged as `drag`, if anywhere.
+///
+/// A drop on an open pane's half splits that pane, which is the only way to stack two
+/// panes in a dock; the border bands of `area` still dock along an edge and the middle
+/// floats the pane.
+fn drop_target_for(
+    area: Rect,
+    panes: &[(String, Rect)],
+    drag: &DockDrag,
+    pointer: egui::Pos2,
+) -> Option<DockTarget> {
+    let own_pane = panes
+        .iter()
+        .find(|(plugin_id, _)| *plugin_id == drag.plugin_id)
+        .map(|(_, rect)| *rect);
+    // A header drag that never left its own pane is a wiggle, not a move.
+    if drag.from_pane && own_pane.is_some_and(|rect| rect.contains(pointer)) {
+        return None;
+    }
+    let on_pane = panes.iter().find(|(plugin_id, rect)| {
+        *plugin_id != drag.plugin_id && rect.contains(pointer)
+    });
+    if let Some((plugin_id, rect)) = on_pane {
+        return Some(DockTarget::Pane {
+            plugin_id: plugin_id.clone(),
+            zone: nearest_half(*rect, pointer),
+        });
+    }
+    drop_target(area, pointer)
+}
+
+/// The half of `rect` that `pointer` is closest to.
+///
+/// Distances are taken relative to the pane's size, so a tall pane stacks at the top and
+/// bottom and a wide one splits left and right — the pane's own shape decides which halves
+/// are easy to hit.
+fn nearest_half(rect: Rect, pointer: egui::Pos2) -> LeafZone {
+    let width = rect.width().max(1.0);
+    let height = rect.height().max(1.0);
+    let across = (pointer.x - rect.left()) / width;
+    let down = (pointer.y - rect.top()) / height;
+    let distances = [
+        (LeafZone::Left, across),
+        (LeafZone::Right, 1.0 - across),
+        (LeafZone::Top, down),
+        (LeafZone::Bottom, 1.0 - down),
+    ];
+    distances
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(zone, _)| zone)
+        .unwrap_or(LeafZone::Right)
 }
 
 /// Which drop zone `pointer` is over, inside `area`.
@@ -100,13 +166,28 @@ pub fn apply_drop(layout: &mut TabPluginLayout, plugin_id: &str, target: DockTar
         DockTarget::Inner(edge) => {
             layout.dock_on_edge(plugin_id, edge, Some(edge.inner_zone()));
         }
+        DockTarget::Pane {
+            plugin_id: onto,
+            zone,
+        } => layout.split_leaf(&onto, zone, plugin_id),
         DockTarget::Overlay => layout.move_to_overlay(plugin_id),
     }
 }
 
 /// The part of `area` a drop on `target` will occupy, for the drag preview.
-fn preview_rect(area: Rect, layout: &TabPluginLayout, target: DockTarget) -> Rect {
+fn preview_rect(
+    area: Rect,
+    panes: &[(String, Rect)],
+    layout: &TabPluginLayout,
+    target: &DockTarget,
+) -> Rect {
     match target {
+        DockTarget::Pane { plugin_id, zone } => {
+            let Some((_, rect)) = panes.iter().find(|(id, _)| id == plugin_id) else {
+                return Rect::NOTHING;
+            };
+            half_rect(*rect, *zone)
+        }
         DockTarget::Overlay => {
             let size = Vec2::new(
                 OVERLAY_SIZE.x.min(area.width()),
@@ -122,6 +203,7 @@ fn preview_rect(area: Rect, layout: &TabPluginLayout, target: DockTarget) -> Rec
             clamp_to(rect, area)
         }
         DockTarget::Outer(edge) | DockTarget::Inner(edge) => {
+            let edge = *edge;
             let depth = clamp_dock_extent(
                 layout.size(edge),
                 if edge.is_vertical() {
@@ -181,6 +263,24 @@ fn preview_rect(area: Rect, layout: &TabPluginLayout, target: DockTarget) -> Rec
                     }
                 }
             }
+        }
+    }
+}
+
+/// The half of `rect` that `zone` names.
+fn half_rect(rect: Rect, zone: LeafZone) -> Rect {
+    match zone {
+        LeafZone::Left => {
+            Rect::from_min_max(rect.min, egui::pos2(rect.center().x, rect.bottom()))
+        }
+        LeafZone::Right => {
+            Rect::from_min_max(egui::pos2(rect.center().x, rect.top()), rect.max)
+        }
+        LeafZone::Top => {
+            Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.center().y))
+        }
+        LeafZone::Bottom => {
+            Rect::from_min_max(egui::pos2(rect.left(), rect.center().y), rect.max)
         }
     }
 }
@@ -248,6 +348,7 @@ pub fn dock_layout(
     let mut actions = Vec::new();
     let area = ui.available_rect_before_wrap();
     let mut remaining = area;
+    let mut panes: Vec<(String, Rect)> = Vec::new();
 
     for edge in DockEdge::ALL {
         let Some(node) = layout.dock_mut(edge).take() else {
@@ -273,15 +374,14 @@ pub fn dock_layout(
                 .max_rect(pane_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        draw_node(
-            &mut child,
+        let mut pen = Pen {
             palette,
-            &mut node,
-            pane_rect,
             content,
-            &mut actions,
+            actions: &mut actions,
             drag,
-        );
+            panes: &mut panes,
+        };
+        draw_node(&mut child, &mut pen, &mut node, pane_rect);
 
         if let Some(new_extent) = edge_splitter(ui, palette, edge, splitter_rect, extent, available)
         {
@@ -310,19 +410,30 @@ pub fn dock_layout(
             OVERLAY_SIZE,
         );
         let rect = clamp_to(rect, remaining);
-        draw_node(ui, palette, &mut node, rect, content, &mut actions, drag);
+        let mut pen = Pen {
+            palette,
+            content,
+            actions: &mut actions,
+            drag,
+            panes: &mut panes,
+        };
+        draw_node(ui, &mut pen, &mut node, rect);
         layout.overlay = Some(node);
     }
 
-    // A drag that ends over the docks moves the pane; anywhere else cancels it.
-    if drag.is_some() {
+    // A drag that ends over another pane moves the pane there, over a border band docks it
+    // on that edge, and anywhere else floats it. Escape calls the whole move off.
+    let released = ui.input(|input| input.pointer.any_released());
+    if let Some(current) = drag.as_mut() {
         let pointer = ui.input(|input| input.pointer.interact_pos());
-        let released = ui.input(|input| input.pointer.any_released());
-        let cancelled = ui.input(|input| input.key_pressed(egui::Key::Escape));
-        if let Some(pointer) = pointer
-            && let Some(target) = drop_target(area, pointer)
-        {
-            let preview = preview_rect(area, layout, target);
+        current.cancelled |= ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let target = if current.cancelled {
+            None
+        } else {
+            pointer.and_then(|pointer| drop_target_for(area, &panes, current, pointer))
+        };
+        if let Some(target) = target {
+            let preview = preview_rect(area, &panes, layout, &target);
             ui.painter().rect_filled(
                 preview,
                 4.0,
@@ -343,9 +454,11 @@ pub fn dock_layout(
                     });
                 }
             }
-        } else if released || cancelled {
-            *drag = None;
         }
+    }
+    if released {
+        // Letting go ends the drag wherever it happened; a cancelled one ends there too.
+        *drag = None;
     }
 
     actions
@@ -491,19 +604,21 @@ fn edge_splitter(
     ((next - extent).abs() > f32::EPSILON).then_some(next)
 }
 
+/// What drawing the docks carries from one pane to the next.
+struct Pen<'a> {
+    palette: &'a Palette,
+    content: &'a mut dyn DockContent,
+    actions: &'a mut Vec<DockAction>,
+    drag: &'a mut Option<DockDrag>,
+    /// Every pane drawn this frame, with the rect it landed in.
+    panes: &'a mut Vec<(String, Rect)>,
+}
+
 /// Draw one node of a dock tree into `rect`.
-fn draw_node(
-    ui: &mut Ui,
-    palette: &Palette,
-    node: &mut LayoutNode,
-    rect: Rect,
-    content: &mut dyn DockContent,
-    actions: &mut Vec<DockAction>,
-    drag: &mut Option<DockDrag>,
-) {
+fn draw_node(ui: &mut Ui, pen: &mut Pen<'_>, node: &mut LayoutNode, rect: Rect) {
     match node {
         LayoutNode::Leaf { plugin_id } => {
-            draw_pane(ui, palette, plugin_id, rect, content, actions, drag);
+            draw_pane(ui, pen, plugin_id, rect);
         }
         LayoutNode::Split {
             direction,
@@ -515,7 +630,7 @@ fn draw_node(
             let total = if vertical { rect.width() } else { rect.height() };
             if total <= SPLITTER_SIZE_PX + 2.0 * MIN_PANE_PX {
                 // Too tight to split: draw the first pane only.
-                draw_node(ui, palette, a, rect, content, actions, drag);
+                draw_node(ui, pen, a, rect);
                 return;
             }
             let first = (total * *ratio - SPLITTER_SIZE_PX / 2.0).clamp(MIN_PANE_PX, total);
@@ -544,8 +659,8 @@ fn draw_node(
                     ),
                 )
             };
-            draw_node(ui, palette, a, a_rect, content, actions, drag);
-            draw_node(ui, palette, b, b_rect, content, actions, drag);
+            draw_node(ui, pen, a, a_rect);
+            draw_node(ui, pen, b, b_rect);
 
             let id = egui::Id::unique(("wassh-dock-inner-splitter", rect.left().to_bits(), rect.top().to_bits()));
             let response = ui.interact(splitter_rect, id, Sense::click_and_drag());
@@ -556,6 +671,7 @@ fn draw_node(
                     CursorIcon::ResizeVertical
                 });
             }
+            let palette = pen.palette;
             let colour = if response.dragged() || response.hovered() {
                 to_color32(palette.accent).gamma_multiply(0.7)
             } else {
@@ -569,7 +685,7 @@ fn draw_node(
                     let next = clamp_split_ratio(*ratio + change / total, total, MIN_PANE_PX);
                     if (next - *ratio).abs() > f32::EPSILON {
                         *ratio = next;
-                        actions.push(DockAction::Resized);
+                        pen.actions.push(DockAction::Resized);
                     }
                 }
             }
@@ -578,15 +694,16 @@ fn draw_node(
 }
 
 /// Frame a single plugin pane and draw its contents.
-fn draw_pane(
-    ui: &mut Ui,
-    palette: &Palette,
-    plugin_id: &str,
-    rect: Rect,
-    content: &mut dyn DockContent,
-    actions: &mut Vec<DockAction>,
-    drag: &mut Option<DockDrag>,
-) {
+fn draw_pane(ui: &mut Ui, pen: &mut Pen<'_>, plugin_id: &str, rect: Rect) {
+    let Pen {
+        palette,
+        content,
+        actions,
+        drag,
+        panes,
+    } = pen;
+    let drag = &mut **drag;
+    panes.push((plugin_id.to_owned(), rect));
     ui.painter()
         .rect_filled(rect, 0.0, to_color32(palette.bg_panel));
     let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), PANE_HEADER_HEIGHT));
@@ -731,11 +848,12 @@ fn draw_pane(
     if handle.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    if handle.dragged() {
+    if handle.dragged() && !drag.as_ref().is_some_and(|drag| drag.cancelled) {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         *drag = Some(DockDrag {
             plugin_id: plugin_id.to_owned(),
             from_pane: true,
+            cancelled: false,
         });
     }
     let close_id = egui::Id::unique(("wassh-dock-close", plugin_id, rect.left().to_bits()));
@@ -926,6 +1044,199 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_on_a_pane_takes_the_half_it_was_dropped_on() {
+        let area = area();
+        let pane = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(300.0, 600.0));
+        let panes = vec![("sftp".to_owned(), pane)];
+        let drag = DockDrag {
+            plugin_id: "monitor".to_owned(),
+            from_pane: false,
+            cancelled: false,
+        };
+
+        // Over the pane's lower half, so the new pane goes below it.
+        assert_eq!(
+            drop_target_for(area, &panes, &drag, egui::pos2(250.0, 600.0)),
+            Some(DockTarget::Pane {
+                plugin_id: "sftp".to_owned(),
+                zone: LeafZone::Bottom,
+            })
+        );
+        // Over its right half, so they end up side by side.
+        assert_eq!(
+            drop_target_for(area, &panes, &drag, egui::pos2(380.0, 350.0)),
+            Some(DockTarget::Pane {
+                plugin_id: "sftp".to_owned(),
+                zone: LeafZone::Right,
+            })
+        );
+        // A drop far from every pane still uses the border bands and the middle.
+        let empty: Vec<(String, Rect)> = Vec::new();
+        assert_eq!(
+            drop_target_for(area, &empty, &drag, egui::pos2(110.0, 300.0)),
+            Some(DockTarget::Outer(DockEdge::Left))
+        );
+        assert_eq!(
+            drop_target_for(area, &empty, &drag, area.center()),
+            Some(DockTarget::Overlay)
+        );
+    }
+
+    #[test]
+    fn a_pane_dropped_on_its_own_half_does_not_move() {
+        let area = area();
+        let pane = Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(300.0, 600.0));
+        let panes = vec![("sftp".to_owned(), pane)];
+        // A header drag that never left its pane is a wiggle, not a move — even though the
+        // same point would otherwise float the pane.
+        let drag = DockDrag {
+            plugin_id: "sftp".to_owned(),
+            from_pane: true,
+            cancelled: false,
+        };
+        assert_eq!(drop_target_for(area, &panes, &drag, pane.center()), None);
+        // A toolbar drag of the same plugin keeps the old answer for that spot.
+        let toolbar = DockDrag {
+            plugin_id: "sftp".to_owned(),
+            from_pane: false,
+            cancelled: false,
+        };
+        assert_eq!(
+            drop_target_for(area, &panes, &toolbar, pane.center()),
+            Some(DockTarget::Overlay)
+        );
+    }
+
+    #[test]
+    fn a_pane_dropped_on_another_stacks_below_it() {
+        let mut layout = TabPluginLayout::default();
+        layout.dock_on_edge("sftp", DockEdge::Left, None);
+        let target = DockTarget::Pane {
+            plugin_id: "sftp".to_owned(),
+            zone: LeafZone::Bottom,
+        };
+        apply_drop(&mut layout, "monitor", target);
+        match layout.left.as_ref().expect("left dock") {
+            LayoutNode::Split {
+                direction, a, b, ..
+            } => {
+                assert_eq!(*direction, SplitDirection::Column, "one above the other");
+                assert_eq!(a.plugin_ids(), vec!["sftp".to_owned()]);
+                assert_eq!(b.plugin_ids(), vec!["monitor".to_owned()]);
+            }
+            other => panic!("expected a stacked split, got {other:?}"),
+        }
+    }
+
+    /// Run one frame of the docks with `events` and report what the drag became.
+    fn frame_with_drag(events: Vec<egui::Event>, drag: &mut Option<DockDrag>) -> Vec<DockAction> {
+        let mut layout = TabPluginLayout::default();
+        layout.dock_on_edge("sftp", DockEdge::Left, None);
+        frame(events, &mut layout, drag)
+    }
+
+    /// Run one frame of `layout` against a fresh context and report what it asked for.
+    fn frame(
+        events: Vec<egui::Event>,
+        layout: &mut TabPluginLayout,
+        drag: &mut Option<DockDrag>,
+    ) -> Vec<DockAction> {
+        let palette = Palette::dark();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut content = FakePane {
+            status: None,
+            action: None,
+        };
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(input, |ui| {
+            actions = dock_layout(ui, &palette, layout, &mut content, drag);
+        });
+        output.drop_without_applying_deltas();
+        actions
+    }
+
+    #[test]
+    fn letting_go_over_a_panes_lower_half_stacks_the_new_pane_below_it() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let mut layout = TabPluginLayout::default();
+        layout.dock_on_edge("sftp", DockEdge::Left, None);
+        let extent = clamp_dock_extent(layout.size(DockEdge::Left), screen.width());
+        let (pane, _, _) = carve(screen, DockEdge::Left, extent);
+        let drop_at = egui::pos2(pane.center().x, pane.top() + pane.height() * 0.75);
+        let mut drag = Some(DockDrag {
+            plugin_id: "monitor".to_owned(),
+            from_pane: false,
+            cancelled: false,
+        });
+
+        let release = |pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(drop_at),
+                egui::Event::PointerButton {
+                    pos: drop_at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(release(true), &mut layout, &mut drag);
+        let actions = frame(release(false), &mut layout, &mut drag);
+        let drop = actions
+            .into_iter()
+            .find_map(|action| match action {
+                DockAction::Drop { plugin_id, target } => Some((plugin_id, target)),
+                _ => None,
+            })
+            .expect("the release drops the pane");
+        assert_eq!(drop.0, "monitor");
+        assert_eq!(
+            drop.1,
+            DockTarget::Pane {
+                plugin_id: "sftp".to_owned(),
+                zone: LeafZone::Bottom,
+            }
+        );
+        apply_drop(&mut layout, "monitor", drop.1);
+        match layout.left.as_ref().expect("left dock") {
+            LayoutNode::Split { direction, a, b, .. } => {
+                assert_eq!(*direction, SplitDirection::Column);
+                assert_eq!(a.plugin_ids(), vec!["sftp".to_owned()]);
+                assert_eq!(b.plugin_ids(), vec!["monitor".to_owned()]);
+            }
+            other => panic!("expected a stacked split, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn escape_calls_the_drag_off() {
+        let mut drag = Some(DockDrag {
+            plugin_id: "monitor".to_owned(),
+            from_pane: true,
+            cancelled: false,
+        });
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let actions = frame_with_drag(vec![escape], &mut drag);
+        assert!(actions.is_empty(), "nothing is dropped: {actions:?}");
+        assert!(
+            drag.as_ref().is_some_and(|drag| drag.cancelled),
+            "Escape must call the drag off"
+        );
+    }
+
+    #[test]
     fn carving_an_edge_leaves_the_rest_for_the_terminal() {
         let (pane, splitter, rest) = carve(area(), DockEdge::Left, 300.0);
         assert_eq!(pane.width(), 300.0);
@@ -1018,8 +1329,8 @@ mod tests {
         layout.set_size(DockEdge::Left, 300.0);
         let area = area();
 
-        let outer = preview_rect(area, &layout, DockTarget::Outer(DockEdge::Left));
-        let inner = preview_rect(area, &layout, DockTarget::Inner(DockEdge::Left));
+        let outer = preview_rect(area, &[], &layout, &DockTarget::Outer(DockEdge::Left));
+        let inner = preview_rect(area, &[], &layout, &DockTarget::Inner(DockEdge::Left));
         assert_eq!(outer.left(), area.left());
         assert_eq!(outer.width(), 150.0);
         assert_eq!(inner.right(), area.left() + 300.0);
@@ -1027,7 +1338,7 @@ mod tests {
         assert!(outer.right() <= inner.left(), "halves do not overlap");
 
         // The overlay preview sits inside the terminal area.
-        let floating = preview_rect(area, &layout, DockTarget::Overlay);
+        let floating = preview_rect(area, &[], &layout, &DockTarget::Overlay);
         assert!(area.contains_rect(floating));
     }
 
