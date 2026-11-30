@@ -229,9 +229,9 @@ impl MountsPane {
                 ui.label(Self::muted(&palette, "Install WinFsp first."));
             }
         });
-        context.set_text(HOST_KEY, host_id);
-        context.set_text(PATH_KEY, path);
-        context.set_text(POINT_KEY, point);
+        context.set_text_if_changed(HOST_KEY, &host_id);
+        context.set_text_if_changed(PATH_KEY, &path);
+        context.set_text_if_changed(POINT_KEY, &point);
     }
 
     /// One mounted folder, with what can be done to it.

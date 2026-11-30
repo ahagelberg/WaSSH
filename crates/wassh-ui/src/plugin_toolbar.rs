@@ -46,87 +46,107 @@ pub struct ToolbarOutput {
 /// Draw the toolbar and report what the user did.
 ///
 /// A click toggles the plugin (open when closed, close when open); a drag starts moving it to
-/// another dock, which is how a closed pane gets placed.
+/// another dock, which is how a closed pane gets placed. The strip scrolls sideways rather
+/// than dropping the buttons that do not fit, so a narrow window still reaches every plugin.
 pub fn plugin_toolbar(
     ui: &mut Ui,
     palette: &Palette,
     buttons: &[ToolbarButton<'_>],
 ) -> ToolbarOutput {
-    let height = TOOLBAR_HEIGHT;
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), height),
-        Sense::hover(),
-    );
-    ui.painter()
-        .rect_filled(rect, 0.0, to_color32(palette.bg_panel));
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom(),
-        egui::Stroke::new(1.0, to_color32(palette.border)),
-    );
-
     let mut output = ToolbarOutput::default();
-    let mut left = rect.left() + TOOLBAR_PADDING;
-    for button in buttons {
-        let galley = ui.painter().layout_no_wrap(
-            button.label.to_owned(),
-            FontId::proportional(12.0),
-            to_color32(palette.text),
-        );
-        let width = galley.size().x + BUTTON_PADDING * 2.0;
-        let button_rect = Rect::from_min_size(
-            egui::pos2(left, rect.center().y - BUTTON_HEIGHT / 2.0),
-            Vec2::new(width, BUTTON_HEIGHT),
-        );
-        left += width + BUTTON_GAP;
-        if !rect.contains_rect(button_rect) {
-            break;
-        }
-
-        let id = egui::Id::unique(("wassh-plugin-toolbar", button.id));
-        let response = ui.interact(button_rect, id, Sense::click_and_drag());
-        let fill = if button.active {
-            colors::tint(palette.accent, palette.bg_panel_2, 0.18)
-        } else if response.hovered() {
-            palette.bg_panel_2
-        } else {
-            palette.bg_panel
-        };
-        ui.painter().rect_filled(button_rect, BUTTON_RADIUS, to_color32(fill));
-        if button.active {
-            ui.painter().rect_stroke(
-                button_rect,
-                BUTTON_RADIUS,
-                egui::Stroke::new(1.0, to_color32(palette.accent)),
-                egui::StrokeKind::Inside,
+    egui::ScrollArea::horizontal()
+        .id_salt("wassh-plugin-toolbar-strip")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            let width: f32 = buttons
+                .iter()
+                .map(|button| button_width(ui, button) + BUTTON_GAP)
+                .sum::<f32>()
+                + TOOLBAR_PADDING;
+            let width = width.max(ui.available_width());
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(width, TOOLBAR_HEIGHT), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 0.0, to_color32(palette.bg_panel));
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom(),
+                egui::Stroke::new(1.0, to_color32(palette.border)),
             );
-        }
-        ui.painter().text(
-            button_rect.center(),
-            Align2::CENTER_CENTER,
-            button.label,
-            FontId::proportional(12.0),
-            to_color32(if button.active {
-                palette.text
-            } else {
-                palette.text_muted
-            }),
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let response = if button.tooltip.is_empty() {
-            response
-        } else {
-            response.on_hover_text(button.tooltip)
-        };
-        if response.dragged() {
-            output.dragging = Some(button.id.to_owned());
-        } else if response.clicked() {
-            output.clicked = Some(button.id.to_owned());
-        }
-    }
+            let mut left = rect.left() + TOOLBAR_PADDING;
+            for button in buttons {
+                let width = button_width(ui, button);
+                let button_rect = Rect::from_min_size(
+                    egui::pos2(left, rect.center().y - BUTTON_HEIGHT / 2.0),
+                    Vec2::new(width, BUTTON_HEIGHT),
+                );
+                left += width + BUTTON_GAP;
+                paint_button(ui, palette, button, button_rect, &mut output);
+            }
+        });
     output
+}
+
+/// How wide a button's label makes it.
+fn button_width(ui: &Ui, button: &ToolbarButton<'_>) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        button.label.to_owned(),
+        FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+    galley.size().x + BUTTON_PADDING * 2.0
+}
+
+/// Draw one button and note what the pointer did with it.
+fn paint_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    button: &ToolbarButton<'_>,
+    button_rect: Rect,
+    output: &mut ToolbarOutput,
+) {
+    let id = egui::Id::unique(("wassh-plugin-toolbar", button.id));
+    let response = ui.interact(button_rect, id, Sense::click_and_drag());
+    let fill = if button.active {
+        colors::tint(palette.accent, palette.bg_panel_2, 0.18)
+    } else if response.hovered() {
+        palette.bg_panel_2
+    } else {
+        palette.bg_panel
+    };
+    ui.painter().rect_filled(button_rect, BUTTON_RADIUS, to_color32(fill));
+    if button.active {
+        ui.painter().rect_stroke(
+            button_rect,
+            BUTTON_RADIUS,
+            egui::Stroke::new(1.0, to_color32(palette.accent)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        button_rect.center(),
+        Align2::CENTER_CENTER,
+        button.label,
+        FontId::proportional(12.0),
+        to_color32(if button.active {
+            palette.text
+        } else {
+            palette.text_muted
+        }),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let response = if button.tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(button.tooltip)
+    };
+    if response.dragged() {
+        output.dragging = Some(button.id.to_owned());
+    } else if response.clicked() {
+        output.clicked = Some(button.id.to_owned());
+    }
 }
 
 #[cfg(test)]

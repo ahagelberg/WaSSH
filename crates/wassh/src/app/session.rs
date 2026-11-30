@@ -73,6 +73,10 @@ struct PluginData {
     from_dialogs: serde_json::Map<String, serde_json::Value>,
     /// Whether the file has been read yet.
     loaded: bool,
+    /// Whether the pane wrote a value since the last look, which is when a compare is owed.
+    dirty: bool,
+    /// Whether the dialog values have to be applied again to what is already in memory.
+    refresh: bool,
 }
 
 impl PluginData {
@@ -101,11 +105,58 @@ impl PluginData {
         self.written.clone_from(&merged);
         self.values = merged;
         self.loaded = true;
+        self.dirty = false;
+        self.refresh = false;
+    }
+
+    /// Apply the dialog values again to what is already in memory.
+    ///
+    /// A settings change does not touch the file: the pane keeps its own values, the keys a
+    /// dialog wrote last time are dropped, and the dialog values are laid over them again.
+    fn reapply(&mut self, id: PluginId, values: &PluginValues) {
+        self.refresh = false;
+        for key in self.from_dialogs.keys() {
+            self.values.remove(key);
+        }
+        self.from_dialogs.clear();
+        let before = self.values.clone();
+        wassh_plugins::settings::apply_to(
+            id,
+            values.app.get(id.as_str()),
+            values.host.get(id.as_str()),
+            &mut self.values,
+        );
+        self.from_dialogs = self
+            .values
+            .iter()
+            .filter(|(key, value)| before.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        self.dirty = true;
+    }
+
+    /// Note whether the pane wrote anything during the call that just ended.
+    fn wrote(&mut self, wrote: bool) {
+        self.dirty |= wrote;
+    }
+
+    /// Store a value as the pane's own, the way a pane writing through its context would.
+    #[cfg(test)]
+    fn set(&mut self, key: &str, value: serde_json::Value) {
+        self.values.insert(key.to_owned(), value);
+        self.dirty = true;
     }
 
     /// The payload to write, when the pane changed something the file owns.
     fn take_changes(&mut self) -> Option<serde_json::Map<String, serde_json::Value>> {
-        if !self.loaded || self.values == self.written {
+        // Panes write through `PluginContext`, which counts the writes: when the count did
+        // not move, the values cannot have changed and there is nothing to look at — which
+        // is what keeps a large pane document (a chat, say) off the frame path.
+        if !self.loaded || !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        if self.values == self.written {
             return None;
         }
         self.written.clone_from(&self.values);
@@ -1537,6 +1588,9 @@ impl SessionEntry {
             return;
         };
         if pane.data.loaded {
+            if pane.data.refresh {
+                pane.data.reapply(pane.id, values);
+            }
             return;
         }
         let stored = store
@@ -1679,6 +1733,7 @@ impl SessionEntry {
             mounts.map(|mounts| mounts as Rc<RefCell<dyn wassh_plugins::RemoteMounts>>);
         let typed;
         let repaint_after;
+        let wrote;
         {
             let mut context = PluginContext {
                 palette,
@@ -1696,6 +1751,7 @@ impl SessionEntry {
                 remote: remote.clone(),
                 mounts: mounts.clone(),
             };
+            let writes_before = wassh_plugins::plugin::value_writes();
             pane.plugin.show(ui, &mut context);
             typed = std::mem::take(&mut context.pending_input);
             repaint_after = context.repaint_after;
@@ -1703,7 +1759,9 @@ impl SessionEntry {
             if !writes.is_empty() {
                 pane.secret_writes.extend(writes);
             }
+            wrote = wassh_plugins::plugin::value_writes() != writes_before;
         }
+        pane.data.wrote(wrote);
         if let Some(after) = repaint_after {
             ui.ctx().request_repaint_after(after);
         }
@@ -1819,13 +1877,15 @@ impl SessionEntry {
                 remote: remote.clone(),
                 mounts: mounts.clone(),
             };
+            let writes_before = wassh_plugins::plugin::value_writes();
             pane.plugin.poll(&mut context);
+            let wrote = wassh_plugins::plugin::value_writes() != writes_before;
             let writes = std::mem::take(&mut context.secret_writes);
             if let Some(asked) = context.repaint_after {
                 after = Some(after.map_or(asked, |best| best.min(asked)));
             }
-            pane.secret_writes.extend(writes);
-            self.panes.push(pane);
+            pane.data.wrote(wrote);
+            pane.secret_writes.extend(writes);            self.panes.push(pane);
         }
         after
     }
@@ -1851,11 +1911,13 @@ impl SessionEntry {
         dirty
     }
 
-    /// Drop the cached plugin data so every pane reloads with the current
-    /// settings values on its next draw.
+    /// Note that the settings a pane reads changed, without going back to its file.
+    ///
+    /// The pane's own values stay in memory; only the values the settings dialogs own are
+    /// taken away and laid over them again on the next draw.
     pub fn reload_pane_settings(&mut self) {
         for pane in &mut self.panes {
-            pane.data.loaded = false;
+            pane.data.refresh = pane.data.loaded;
         }
     }
 
@@ -5217,8 +5279,8 @@ mod tests {
         entry.load_pane_data(slot, None, &PluginValues::default());
         assert!(entry.take_dirty_plugins().is_empty(), "no edits yet");
 
-        entry.panes[slot].data.values.insert(
-            wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY.to_owned(),
+        entry.panes[slot].data.set(
+            wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY,
             serde_json::json!("keep me"),
         );
         let dirty = entry.take_dirty_plugins();
@@ -5237,6 +5299,60 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), value.clone()))
             .collect()
+    }
+
+    #[test]
+    fn a_settings_change_reaches_a_pane_that_is_already_loaded() {
+        let mut data = PluginData::default();
+        let mut values = PluginValues::default();
+        values
+            .host
+            .insert("connection-logger".to_owned(), plugin_map(&[("maxEntries", serde_json::json!(10))]));
+        data.load(
+            plugin_map(&[("mine", serde_json::json!("kept"))]),
+            PluginId::ConnectionLogger,
+            &values,
+        );
+        assert_eq!(data.values.get("maxEntries"), Some(&serde_json::json!(10)));
+
+        // What the pane wrote itself stays put when the setting changes.
+        data.values
+            .insert("mine".to_owned(), serde_json::json!("changed"));
+        let mut values = PluginValues::default();
+        values
+            .host
+            .insert("connection-logger".to_owned(), plugin_map(&[("maxEntries", serde_json::json!(40))]));
+        data.reapply(PluginId::ConnectionLogger, &values);
+
+        assert_eq!(data.values.get("maxEntries"), Some(&serde_json::json!(40)));
+        assert_eq!(
+            data.values.get("mine"),
+            Some(&serde_json::json!("changed")),
+            "a settings change dropped what the pane wrote"
+        );
+        // The dialog's key is not the pane's to save.
+        let payload = data.take_changes().expect("the pane's own change");
+        assert_eq!(payload.get("maxEntries"), None);
+        assert_eq!(payload.get("mine"), Some(&serde_json::json!("changed")));
+    }
+
+    #[test]
+    fn a_pane_that_wrote_nothing_is_not_looked_at() {
+        let mut data = PluginData::default();
+        data.load(
+            plugin_map(&[("mine", serde_json::json!("kept"))]),
+            PluginId::Scratchpad,
+            &PluginValues::default(),
+        );
+        data.wrote(false);
+        assert!(data.take_changes().is_none());
+        data.wrote(true);
+        data.values.insert("mine".to_owned(), serde_json::json!("new"));
+        assert_eq!(
+            data.take_changes().and_then(|payload| payload.get("mine").cloned()),
+            Some(serde_json::json!("new"))
+        );
+        assert!(data.take_changes().is_none(), "reported only once");
     }
 
     #[test]
@@ -5326,8 +5442,7 @@ mod tests {
         // The pane writes something of its own: only that is persisted.
         entry.panes[slot]
             .data
-            .values
-            .insert("note".to_owned(), serde_json::json!("hello"));
+            .set("note", serde_json::json!("hello"));
         let dirty = entry.take_dirty_plugins();
         assert_eq!(dirty.len(), 1);
         let payload = &dirty[0].2;

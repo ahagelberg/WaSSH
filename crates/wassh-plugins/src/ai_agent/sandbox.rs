@@ -30,6 +30,10 @@ const WRITABLE_DEVICES: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confinement {
     /// The kernel confines the command's writes to [`writable`].
+    ///
+    /// Only a kernel that can enforce it ever answers this, so the variant reads as unused on
+    /// the platforms that cannot.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Enforced,
     /// Nothing confines it, and this is why.
     None(&'static str),

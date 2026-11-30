@@ -125,6 +125,17 @@ mod imp {
         }
     }
 
+    impl Drop for Live {
+        fn drop(&mut self) {
+            // The session goes before the mount, so the callbacks WinFsp waits for fail at
+            // once instead of running into their network timeout.
+            if let Some(mut session) = self.session.take() {
+                session.disconnect();
+            }
+            drop(self.mount.take());
+        }
+    }
+
     /// Every mount the app knows about.
     pub struct Mounts {
         inventory: Inventory,
@@ -301,7 +312,7 @@ mod imp {
                 }
                 None => {
                     let fs = Arc::new(SftpFs::new(client));
-                    match Mount::start(fs.clone(), &label, &live.mount_point) {
+                    match Mount::start(fs.clone(), &label, &live.mount_point, &live.remote_path) {
                         Ok(mount) => {
                             live.fs = Some(fs);
                             live.mount = Some(mount);
@@ -342,7 +353,7 @@ mod imp {
                 session.disconnect();
             }
             live.pending = None;
-            live.mount = None;
+            take_down(live.mount.take(), None);
             if let Some(fs) = live.fs.as_ref() {
                 fs.clear_client();
             }
@@ -399,13 +410,7 @@ mod imp {
         /// Stop a mount: the drive goes, the session is dropped.
         fn stop(&mut self, key: &str) {
             if let Some(mut live) = self.live.remove(key) {
-                live.mount = None;
-                if let Some(fs) = live.fs.as_ref() {
-                    fs.clear_client();
-                }
-                if let Some(mut session) = live.session.take() {
-                    session.disconnect();
-                }
+                take_down(live.mount.take(), live.session.take());
             }
         }
 
@@ -422,6 +427,29 @@ mod imp {
                 .filter(|point| !Path::new(&format!("{point}\\")).exists())
                 .collect()
         }
+    }
+
+    /// Take a mount down without making the frame that asked for it wait.
+    ///
+    /// WinFsp's dispatcher stops only once every callback has returned, and a callback can be
+    /// waiting on the network. The connection goes first, so those calls fail at once, and the
+    /// rest of the teardown runs on its own thread: a slow host must not stall the window.
+    fn take_down(mount: Option<Mount>, session: Option<SshSession>) {
+        if mount.is_none() && session.is_none() {
+            return;
+        }
+        // A thread that cannot be started drops what it captured, which takes the mount down
+        // here instead — slower for this frame, but the drive still goes.
+        let _ = std::thread::Builder::new()
+            .name("wassh-unmount".to_owned())
+            .spawn(move || {
+                if let Some(mut session) = session {
+                    session.disconnect();
+                }
+                if let Some(mount) = mount {
+                    mount.unmount();
+                }
+            });
     }
 
     impl RemoteMounts for Mounts {

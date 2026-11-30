@@ -299,7 +299,15 @@ fn heading_size(level: usize) -> f32 {
     HEADING_SIZES[level.saturating_sub(1).min(HEADING_SIZES.len() - 1)]
 }
 
-fn render_list_item(ui: &mut Ui, marker: String, item: &str, ink: Ink) {
+fn render_list_item(
+    ui: &mut Ui,
+    marker: String,
+    item: &str,
+    ink: Ink,
+    version: u64,
+    index: usize,
+    laid: &mut Laid,
+) {
     ui.add_space(LIST_ITEM_SPACE);
     ui.horizontal_top(|ui| {
         ui.add_sized(
@@ -311,13 +319,15 @@ fn render_list_item(ui: &mut Ui, marker: String, item: &str, ink: Ink) {
             )
             .halign(egui::Align::Max),
         );
-        ui.add(egui::Label::new(inline_job(item, ink, BODY_TEXT_SIZE)).wrap());
+        let job = laid.job(version, index, ink, || inline_job(item, ink, BODY_TEXT_SIZE));
+        ui.add(egui::Label::new(job).wrap());
     });
 }
 
-/// Draw a Markdown document in `ink`.
+/// Draw a Markdown document in `ink`, laying out whatever is not laid out yet.
 pub fn render(ui: &mut Ui, ink: Ink, text: &str) {
-    draw(ui, ink, &blocks(text));
+    let mut laid = Laid::default();
+    draw(ui, ink, &blocks(text), 0, &mut laid);
 }
 
 /// Fingerprint of a document's text, so a frame can tell whether it is already parsed.
@@ -328,9 +338,55 @@ pub fn fingerprint(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Draw blocks that are already parsed.
-pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block]) {
-    for block in blocks {
+/// A document's laid-out text, kept between frames.
+///
+/// Building a line's job parses its inline markers and makes a run for each of them, and that
+/// happened for every line of every message on every frame. A block that has not changed is
+/// kept as the job it was built from, and egui lays it out as it always did.
+#[derive(Default)]
+pub struct Laid {
+    /// The document this was built for: a new version drops every job.
+    version: u64,
+    jobs: Vec<LaidJob>,
+}
+
+#[derive(Default)]
+struct LaidJob {
+    ink: Option<Ink>,
+    job: Option<LayoutJob>,
+}
+
+impl Laid {
+    /// The job for one block, built again only when its document or its ink moved.
+    fn job(
+        &mut self,
+        version: u64,
+        index: usize,
+        ink: Ink,
+        make: impl FnOnce() -> LayoutJob,
+    ) -> LayoutJob {
+        if self.version != version {
+            self.version = version;
+            self.jobs.clear();
+        }
+        if self.jobs.len() <= index {
+            self.jobs.resize_with(index + 1, LaidJob::default);
+        }
+        let block = &mut self.jobs[index];
+        if block.ink == Some(ink)
+            && let Some(job) = &block.job
+        {
+            return job.clone();
+        }
+        let job = make();
+        block.ink = Some(ink);
+        block.job = Some(job.clone());
+        job
+    }
+}
+/// Draw blocks that are already parsed, laying out again only what changed.
+pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block], version: u64, laid: &mut Laid) {
+    for (index, block) in blocks.iter().enumerate() {
         match block {
             Block::Heading(level, title) => {
                 ui.add_space(HEADING_TOP_SPACE);
@@ -343,14 +399,23 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block]) {
                 ui.add_space(HEADING_BOTTOM_SPACE);
             }
             Block::Paragraph(line) => {
-                ui.add(egui::Label::new(inline_job(line, ink, BODY_TEXT_SIZE)).wrap());
+                let job = laid.job(version, index, ink, || inline_job(line, ink, BODY_TEXT_SIZE));
+                ui.add(egui::Label::new(job).wrap());
                 ui.add_space(PARAGRAPH_SPACE);
             }
             Block::Bullet(item) => {
-                render_list_item(ui, "•".to_owned(), item, ink);
+                render_list_item(ui, "•".to_owned(), item, ink, version, index, laid);
             }
             Block::Numbered(number, item) => {
-                render_list_item(ui, format!("{number}."), item, ink);
+                render_list_item(
+                    ui,
+                    format!("{number}."),
+                    item,
+                    ink,
+                    version,
+                    index,
+                    laid,
+                );
             }
             Block::Quote(line) => {
                 ui.horizontal_top(|ui| {
@@ -360,7 +425,9 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block]) {
                             egui::RichText::new("▏").size(BODY_TEXT_SIZE).color(ink.muted),
                         ),
                     );
-                    ui.add(egui::Label::new(inline_job(line, ink, BODY_TEXT_SIZE)).wrap());
+                    let job =
+                        laid.job(version, index, ink, || inline_job(line, ink, BODY_TEXT_SIZE));
+                    ui.add(egui::Label::new(job).wrap());
                 });
                 ui.add_space(PARAGRAPH_SPACE);
             }
@@ -372,13 +439,8 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block]) {
                     .fill(ink.plate)
                     .inner_margin(egui::Margin::symmetric(6, 4))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(lines.join("\n"))
-                                .size(CODE_TEXT_SIZE)
-                                .line_height(Some(CODE_TEXT_SIZE * LINE_SPACING))
-                                .monospace()
-                                .color(ink.text),
-                        );
+                        let job = laid.job(version, index, ink, || code_job(lines, ink));
+                        ui.add(egui::Label::new(job));
                     });
                 ui.add_space(PARAGRAPH_SPACE);
             }
@@ -387,6 +449,22 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block]) {
             }
         }
     }
+}
+
+/// The job of one fenced block: one monospaced run of its lines.
+fn code_job(lines: &[String], ink: Ink) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(
+        &lines.join("\n"),
+        0.0,
+        TextFormat {
+            font_id: FontId::monospace(CODE_TEXT_SIZE),
+            color: ink.text,
+            line_height: Some(CODE_TEXT_SIZE * LINE_SPACING),
+            ..Default::default()
+        },
+    );
+    job
 }
 
 #[cfg(test)]
@@ -502,6 +580,9 @@ mod tests {
                     "•".to_owned(),
                     "This list item is long enough to wrap onto multiple lines in a narrow pane.",
                     Ink::pane(&Palette::dark()),
+                    0,
+                    0,
+                    &mut Laid::default(),
                 );
             });
         });

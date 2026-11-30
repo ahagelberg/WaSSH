@@ -212,6 +212,27 @@ pub fn toolbar_plugins() -> impl Iterator<Item = PluginManifest> {
     PluginId::UI_ORDER.into_iter().map(PluginId::manifest)
 }
 
+/// Switch on every built-in the settings file has never seen.
+///
+/// A plugin added in a later release is missing from both lists of an older file, so it is
+/// enabled and recorded as seen. A plugin in `known` but not in `enabled` was turned off by
+/// the user, so it stays off. Answers whether anything changed.
+pub fn adopt_new_plugins(enabled: &mut Vec<String>, known: &mut Vec<String>) -> bool {
+    let mut added = false;
+    for id in PluginId::ALL {
+        let id = id.as_str();
+        if known.iter().any(|seen| seen == id) {
+            continue;
+        }
+        known.push(id.to_owned());
+        if !enabled.iter().any(|on| on == id) {
+            enabled.push(id.to_owned());
+        }
+        added = true;
+    }
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +249,23 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), 9);
+    }
+
+    /// A plugin shipped since the settings were written is switched on once; one the user
+    /// turned off stays off.
+    #[test]
+    fn a_newly_shipped_plugin_is_adopted_once() {
+        let mut enabled = vec!["sftp".to_owned(), "mounts".to_owned()];
+        let mut known: Vec<String> = ["sftp", "ai-agent", "mounts"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        // "ai-agent" is known but not enabled: the user turned it off, so it stays off.
+        assert!(adopt_new_plugins(&mut enabled, &mut known));
+        assert!(enabled.contains(&"server-monitor".to_owned()));
+        assert!(!enabled.contains(&"ai-agent".to_owned()));
+        // Everything is seen now, so a second pass changes nothing.
+        assert!(!adopt_new_plugins(&mut enabled, &mut known));
     }
 
     #[test]

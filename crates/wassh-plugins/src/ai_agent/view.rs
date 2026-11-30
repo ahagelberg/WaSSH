@@ -253,6 +253,14 @@ const EDIT_WHILE_BUSY: &str = "Stop the current run before editing an earlier me
 const BADGE_TINT: f32 = 0.25;
 /// Characters kept from one tool's output.
 const TOOL_OUTPUT_MAX_CHARS: usize = 4_000;
+/// How often a conversation that is still moving is written down.
+///
+/// A reply in flight is a draft: writing it every frame would serialise and save the entire
+/// chat sixty times a second, and writing it every few seconds costs a crash at most the last
+/// few words of an unfinished answer.
+const SAVE_INTERVAL_MS: u64 = 8_000;
+/// Milliseconds between frames while a reply is arriving.
+const STREAM_FRAME_MS: u64 = 33;
 /// Badge on a `run_script` card.
 const SCRIPT_BADGE: &str = "Script";
 /// How many tool tags a script card names before it counts the rest.
@@ -545,11 +553,13 @@ struct Queued {
 /// One turn's Markdown, with the fingerprint of the text it was parsed from.
 ///
 /// Markdown parsing splits every line into styled runs and allocates for each of them, so
-/// the result is kept in step with the transcript rather than rebuilt every frame.
+/// the result is kept in step with the transcript rather than rebuilt every frame. The laid
+/// out text is kept beside it for the same reason.
 #[derive(Default)]
 struct ParsedTurn {
     fingerprint: u64,
     blocks: Vec<Block>,
+    laid: super::markdown::Laid,
 }
 
 /// What the user did with the sudo card.
@@ -840,6 +850,14 @@ pub struct AiAgent {
     map_saved: u64,
     /// System-facts revision the host's plugin data holds.
     system_saved: u64,
+    /// Fingerprint of the conversation the host's plugin data holds.
+    conversation_saved: Option<u64>,
+    /// When the conversation was last written, so a stream is not saved every frame.
+    conversation_saved_at: u64,
+    /// Whether the conversation was streaming when it was last written.
+    conversation_saved_streaming: bool,
+    /// The chats set aside, as JSON, and the stamp it was built from.
+    chats_json: Option<(u64, Value)>,
     /// Set by the popup: rebuild the map on the next frame.
     map_rebuild: bool,
     /// Set by the popup: have the files of the map described by the model.
@@ -943,6 +961,10 @@ impl Default for AiAgent {
             expanded_chats: std::collections::BTreeSet::new(),
             map_saved: 0,
             system_saved: 0,
+            conversation_saved: None,
+            conversation_saved_at: 0,
+            conversation_saved_streaming: false,
+            chats_json: None,
             map_rebuild: false,
             map_deep_wanted: false,
             map_deep: None,
@@ -2563,6 +2585,7 @@ the commands. Callable now:",
             let parsed = ParsedTurn {
                 fingerprint,
                 blocks: super::markdown::blocks(text),
+                laid: super::markdown::Laid::default(),
             };
             match cache.get_mut(index) {
                 Some(cached) => *cached = parsed,
@@ -2572,12 +2595,14 @@ the commands. Callable now:",
         cache.truncate(turns.len());
     }
 
-    /// The parsed Markdown of one turn of the conversation on screen.
-    fn blocks(&self, source: TranscriptSource, index: usize) -> &[Block] {
-        match source {
-            TranscriptSource::Main => &self.parsed[index].blocks,
-            TranscriptSource::Subagent(_) => &self.parsed_sub[index].blocks,
-        }
+    /// The copy button of `turn_index` that is still showing its confirmation, if any.
+    fn copied_recently(
+        copied: Option<(usize, CopyTarget, u64)>,
+        now: u64,
+        turn_index: usize,
+    ) -> Option<CopyTarget> {
+        let (saved, target, at) = copied?;
+        (saved == turn_index && now.saturating_sub(at) < COPY_FEEDBACK_MS).then_some(target)
     }
 
     /// Paint the transcript, answering where each user bubble landed on screen.
@@ -2595,6 +2620,12 @@ the commands. Callable now:",
         let agent = match source {
             TranscriptSource::Main => &self.agent,
             TranscriptSource::Subagent(index) => &self.agent.subagents[index].agent,
+        };
+        // The parsed turns are lent out beside the agent so the drawn text can keep what it
+        // laid out, without borrowing the pane twice.
+        let parsed = match source {
+            TranscriptSource::Main => &mut self.parsed,
+            TranscriptSource::Subagent(_) => &mut self.parsed_sub,
         };
         if agent.turns.is_empty() {
             let empty = if self.providers.is_empty() {
@@ -2623,10 +2654,14 @@ the commands. Callable now:",
                     {
                         edit_action = prompt_editor(ui, palette, edit);
                     } else {
+                        let turn = &mut parsed[index];
+                        let version = turn.fingerprint;
                         let reply = user_bubble(
                             ui,
                             palette,
-                            self.blocks(source, index),
+                            &turn.blocks,
+                            &mut turn.laid,
+                            version,
                             *meta,
                             ("turn", index),
                         );
@@ -2640,7 +2675,9 @@ the commands. Callable now:",
                     // A reply waiting for its first token, or one that only asked for
                     // tools, has no words to show: no bubble for it.
                     if !text.trim().is_empty() {
-                        assistant_bubble(ui, palette, self.blocks(source, index));
+                        let turn = &mut parsed[index];
+                        let version = turn.fingerprint;
+                        assistant_bubble(ui, palette, &turn.blocks, &mut turn.laid, version);
                     }
                     if *stopped {
                         ui.label(
@@ -2667,7 +2704,7 @@ the commands. Callable now:",
                             failed: *failed,
                             running: running == Some(index),
                             turn_index: index,
-                            copied: self.copied_recently(index),
+                            copied: Self::copied_recently(self.copied, self.agent.now_ms, index),
                         },
                     );
                     stop_command |= reply.stop;
@@ -2826,13 +2863,6 @@ the commands. Callable now:",
     /// Remember that a tool card's copy button confirmed.
     fn mark_copied(&mut self, turn_index: usize, target: CopyTarget) {
         self.copied = Some((turn_index, target, self.agent.now_ms));
-    }
-
-    /// The copy button of `turn_index` that is still showing its confirmation, if any.
-    fn copied_recently(&self, turn_index: usize) -> Option<CopyTarget> {
-        let (saved, target, at) = self.copied?;
-        (saved == turn_index && self.agent.now_ms.saturating_sub(at) < COPY_FEEDBACK_MS)
-            .then_some(target)
     }
 
     /// Open the prompt at `index` in the transcript, ready to be rewritten.
@@ -3456,8 +3486,18 @@ the commands. Callable now:",
                 // The backdrop spans the whole transcript, so nothing shows beside the
                 // pinned bubble where it scrolls underneath.
                 ui.set_min_width(ui.available_width());
-                user_bubble(ui, palette, &self.parsed[*index].blocks, *meta, ("pinned", *index))
-                    .clicked
+                let turn = &mut self.parsed[*index];
+                let version = turn.fingerprint;
+                user_bubble(
+                    ui,
+                    palette,
+                    &turn.blocks,
+                    &mut turn.laid,
+                    version,
+                    *meta,
+                    ("pinned", *index),
+                )
+                .clicked
             })
             .inner;
         Some(PinnedBubble {
@@ -4055,6 +4095,8 @@ fn user_bubble(
     ui: &mut Ui,
     palette: &Palette,
     blocks: &[Block],
+    laid: &mut super::markdown::Laid,
+    version: u64,
     meta: UserMeta,
     salt: (&'static str, usize),
 ) -> BubbleReply {
@@ -4102,7 +4144,13 @@ fn user_bubble(
                             .max_height(cap)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                super::markdown::draw(ui, Ink::on_accent(), blocks);
+                                super::markdown::draw(
+                                    ui,
+                                    Ink::on_accent(),
+                                    blocks,
+                                    version,
+                                    laid,
+                                );
                             });
                         hit.map_or(scrolled.inner_rect, |hit| hit.union(scrolled.inner_rect))
                     })
@@ -4126,7 +4174,13 @@ fn user_bubble(
 }
 
 /// An assistant response: Markdown in a neutral bubble against the left edge.
-fn assistant_bubble(ui: &mut Ui, palette: &Palette, blocks: &[Block]) {
+fn assistant_bubble(
+    ui: &mut Ui,
+    palette: &Palette,
+    blocks: &[Block],
+    laid: &mut super::markdown::Laid,
+    version: u64,
+) {
     let room = ui.available_width() * MESSAGE_BUBBLE_SHARE;
     ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
         egui::Frame::new()
@@ -4137,7 +4191,7 @@ fn assistant_bubble(ui: &mut Ui, palette: &Palette, blocks: &[Block]) {
             .show(ui, |ui| {
                 ui.set_max_width(room);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    super::markdown::draw(ui, Ink::pane(palette), blocks);
+                    super::markdown::draw(ui, Ink::pane(palette), blocks, version, laid);
                 });
             });
     });
@@ -4394,7 +4448,6 @@ fn tool_card(
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let shown = card_preview(output);
             let (outcome, outcome_colour) = if running {
                 ("running", muted)
             } else if failed {
@@ -4443,6 +4496,8 @@ fn tool_card(
                 });
             })
             .body(|ui| {
+                // Only an open card needs the preview, and building it walks the output.
+                let shown = card_preview(output);
                 if tool_output(
                     ui,
                     palette,
@@ -5541,9 +5596,11 @@ script normally stops after {} seconds of JavaScript.",
         context.session = session;
 
         // A run in flight, a summary or an attachment being read all finish outside a frame,
-        // so the pane asks for the next one whether or not its tab is drawn.
+        // so the pane asks for the next one whether or not its tab is drawn. Asking for it at
+        // a walking pace rather than at once keeps a streaming reply from pinning the window
+        // to its highest frame rate, which is what made a long chat stutter.
         if self.working() {
-            context.request_repaint_after(std::time::Duration::ZERO);
+            context.request_repaint_after(streaming_interval());
         }
     }
 
@@ -5823,50 +5880,14 @@ tools.",
 
     /// Write the conversation, the map and the system facts into the pane's data.
     ///
-    /// Done once a frame rather than on every change: the host compares the values with
-    /// what it last wrote, so an unchanged pane costs nothing to save.
+    /// The host stores the whole conversation as one value and writes the pane's file when
+    /// that value changes, so the conversation is only rebuilt when something actually
+    /// changed, and at a walking pace while a reply is still arriving. The map and the system
+    /// facts are written by their own revision, which is cheap to check.
     fn save_state(&mut self, context: &mut PluginContext<'_>) {
-        // Keep the conversation.
-        let chats: Vec<Value> = self
-            .chats
-            .iter()
-            .map(|chat| {
-                json!({
-                    "title": chat.title,
-                    "created": chat.created,
-                    "cwd": chat.cwd,
-                    "model": chat.model,
-                    "provider": chat.provider,
-                    "turns": turns_to_json(&chat.turns),
-                    "history": history_to_json(&chat.history),
-                    "subagents": subagents_to_json(&chat.subagents),
-                    "compacted": chat.compacted,
-                    "loaded": chat.loaded.to_json(),
-                    "planMode": chat.plan,
-                    "usage": chat.usage.to_json()
-                })
-            })
-            .collect();
-        context.set_value(
-            CONVERSATION_KEY,
-            json!({
-                "version": DATA_VERSION,
-                "title": self.title(),
-                "created": self.created,
-                "model": self.model,
-                "provider": self.active().map(|provider| provider.id.clone()),
-                "cwd": self.agent.cwd,
-                "turns": turns_to_json(&self.agent.turns),
-                "history": history_to_json(&self.agent.history),
-                "subagents": subagents_to_json(&self.agent.subagents),
-                "compacted": self.agent.compacted,
-                "loaded": self.agent.loaded.to_json(),
-                "planMode": self.agent.plan,
-                "usage": self.agent.usage.to_json(),
-                "chats": chats
-            }),
-        );
-        // The map is host state: written once per change, not once per frame.
+        if self.conversation_due() {
+            self.write_conversation(context);
+        }
         if self.agent.map.revision != self.map_saved {
             self.map_saved = self.agent.map.revision;
             context.set_value(MAP_KEY, self.agent.map.to_json());
@@ -5877,6 +5898,198 @@ tools.",
         }
     }
 
+    /// Whether the conversation has moved enough to be written again.
+    ///
+    /// A reply that is still arriving is a draft: it is written every so often so a crash
+    /// costs at most a few seconds of it, and everything else — a prompt, a tool result, an
+    /// edited message, a compaction, a chat set aside — is written as soon as it happens.
+    fn conversation_due(&mut self) -> bool {
+        let stamp = self.conversation_stamp();
+        let streaming = self.streaming();
+        // A reply that has just finished is written out even when the stamp says nothing
+        // moved: that is the moment the last of it and its usage become final.
+        let settling = self.conversation_saved_streaming && !streaming;
+        self.conversation_saved_streaming = streaming;
+        if self.conversation_saved == Some(stamp) && !settling {
+            return false;
+        }
+        if streaming
+            && self.agent.now_ms.saturating_sub(self.conversation_saved_at) < SAVE_INTERVAL_MS
+        {
+            return false;
+        }
+        self.conversation_saved = Some(stamp);
+        self.conversation_saved_at = self.agent.now_ms;
+        true
+    }
+
+    /// Whether words are arriving from the model, so the conversation moves every frame.
+    fn streaming(&self) -> bool {
+        matches!(self.agent.phase, Some(Phase::Streaming { .. }))
+            || self.agent.subagents_running() > 0
+    }
+
+    /// Put the conversation and the chats filed under it into the pane's data.
+    ///
+    /// The chats that were set aside rarely change, so their JSON is kept between saves: a
+    /// reply arriving only costs the live conversation.
+    fn write_conversation(&mut self, context: &mut PluginContext<'_>) {
+        let chats_stamp = self.chats_stamp();
+        let chats = match self.chats_json.take() {
+            Some((stamp, value)) if stamp == chats_stamp => value,
+            _ => Value::Array(
+                self.chats
+                    .iter()
+                    .map(|chat| {
+                        json!({
+                            "title": chat.title,
+                            "created": chat.created,
+                            "cwd": chat.cwd,
+                            "model": chat.model,
+                            "provider": chat.provider,
+                            "turns": turns_to_json(&chat.turns),
+                            "history": history_to_json(&chat.history),
+                            "subagents": subagents_to_json(&chat.subagents),
+                            "compacted": chat.compacted,
+                            "loaded": chat.loaded.to_json(),
+                            "planMode": chat.plan,
+                            "usage": chat.usage.to_json()
+                        })
+                    })
+                    .collect(),
+            ),
+        };
+        let conversation = json!({
+            "version": DATA_VERSION,
+            "title": self.title(),
+            "created": self.created,
+            "model": self.model,
+            "provider": self.active().map(|provider| provider.id.clone()),
+            "cwd": self.agent.cwd,
+            "turns": turns_to_json(&self.agent.turns),
+            "history": history_to_json(&self.agent.history),
+            "subagents": subagents_to_json(&self.agent.subagents),
+            "compacted": self.agent.compacted,
+            "loaded": self.agent.loaded.to_json(),
+            "planMode": self.agent.plan,
+            "usage": self.agent.usage.to_json(),
+            "chats": chats.clone()
+        });
+        // Kept for the next save; the clone above shares nothing with it, so the value in the
+        // pane's data can be replaced without touching this copy.
+        self.chats_json = Some((chats_stamp, chats));
+        context.set_value(CONVERSATION_KEY, conversation);
+    }
+
+    /// A number that changes when any chat set aside changes.
+    fn chats_stamp(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for chat in &self.chats {
+            chat.title.hash(&mut hasher);
+            chat.turns.len().hash(&mut hasher);
+            chat.history.len().hash(&mut hasher);
+            chat.compacted.len().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// A number that changes when anything the stored conversation holds changes.
+    ///
+    /// It is read every frame, so it only looks at sizes and the ends of the texts: a reply
+    /// that grows moves it, and a message that is rewritten moves it, without walking the
+    /// whole transcript to hash it.
+    fn conversation_stamp(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.model.hash(&mut hasher);
+        self.active().map(|provider| provider.id.as_str()).hash(&mut hasher);
+        self.agent.cwd.hash(&mut hasher);
+        self.agent.plan.hash(&mut hasher);
+        self.agent.compacted.len().hash(&mut hasher);
+        self.agent.history.len().hash(&mut hasher);
+        self.agent.turns.len().hash(&mut hasher);
+        for turn in &self.agent.turns {
+            turn_stamp(turn).hash(&mut hasher);
+        }
+        self.agent.subagents.len().hash(&mut hasher);
+        for subagent in &self.agent.subagents {
+            subagent.agent.turns.len().hash(&mut hasher);
+            if let Some(last) = subagent.agent.turns.last() {
+                turn_stamp(last).hash(&mut hasher);
+            }
+        }
+        self.chats.len().hash(&mut hasher);
+        for chat in &self.chats {
+            chat.title.hash(&mut hasher);
+            chat.turns.len().hash(&mut hasher);
+            chat.history.len().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
+/// What one turn holds, as the stamp sees it: its kind, its sizes and the ends of its texts.
+///
+/// It is read every frame, so it never walks a text: the size says a reply grew, and the
+/// first and last few bytes say whether a text of the same size was rewritten.
+fn turn_stamp(turn: &Turn) -> (u8, usize, u64, u64) {
+    fn ends(text: &str) -> (u64, u64) {
+        use std::hash::{Hash as _, Hasher as _};
+        const EDGE: usize = 8;
+        let bytes = text.as_bytes();
+        let mut head = std::collections::hash_map::DefaultHasher::new();
+        bytes[..bytes.len().min(EDGE)].hash(&mut head);
+        let mut tail = std::collections::hash_map::DefaultHasher::new();
+        bytes[bytes.len().saturating_sub(EDGE)..].hash(&mut tail);
+        (head.finish(), tail.finish())
+    }
+    match turn {
+        Turn::User { text, .. } => (0, text.len(), ends(text).0, ends(text).1),
+        Turn::Assistant { text, stopped } => {
+            (1 + *stopped as u8, text.len(), ends(text).0, ends(text).1)
+        }
+        Turn::Tool {
+            output,
+            failed,
+            label,
+            ..
+        } => (
+            3 + *failed as u8,
+            output.len() + label.len(),
+            ends(output).0 ^ ends(label).0,
+            ends(output).1,
+        ),
+        Turn::Denied(reason) => (5, reason.len(), ends(reason).0, ends(reason).1),
+        Turn::Question { text, answer } => (
+            6,
+            text.len(),
+            ends(text).0,
+            ends(answer.as_deref().unwrap_or_default()).1 ^ answer.is_some() as u64,
+        ),
+        Turn::Script {
+            code,
+            calls,
+            result,
+            failed,
+            console,
+        } => (
+            7 + *failed as u8,
+            code.len() + console.len() + calls.len(),
+            ends(code).0 ^ ends(result.as_deref().unwrap_or_default()).0,
+            ends(console).1,
+        ),
+        Turn::Error(text) | Turn::Notice(text) => (9, text.len(), ends(text).0, ends(text).1),
+    }
+}
+
+/// How often the pane asks for a frame while a reply is arriving.
+///
+/// Text that appears sixty times a second reads no better than text that appears thirty
+/// times a second, and every one of those frames lays out the whole transcript again, so the
+/// slower pace keeps the window responsive while the model writes.
+fn streaming_interval() -> std::time::Duration {
+    std::time::Duration::from_millis(STREAM_FRAME_MS)
 }
 
 impl Plugin for AiAgent {
@@ -5902,7 +6115,6 @@ impl Plugin for AiAgent {
     /// on its own thread, and this is where its tools, sub-agents and queue are moved on.
     fn poll(&mut self, context: &mut PluginContext<'_>) {
         self.tick(context);
-        self.save_state(context);
     }
 
     /// Whether a chat is in flight, so the host keeps polling this pane every frame.
@@ -7366,6 +7578,70 @@ mod tests {
             plugin.parsed[1].blocks,
             crate::ai_agent::markdown::blocks("one two")
         );
+    }
+
+    #[test]
+    fn a_settled_chat_is_not_written_to_the_host_again() {
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            PROVIDERS_KEY.to_owned(),
+            json!([{ "id": "ollama", "name": "Ollama", "protocol": "openai",
+                     "baseUrl": "http://127.0.0.1:11434/v1", "models": ["llama3.1"] }]),
+        );
+        let mut plugin = AiAgent::default();
+        plugin.agent.turns.push(Turn::User {
+            text: "hello".to_owned(),
+            meta: crate::ai_agent::agent::UserMeta::default(),
+        });
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let written = settings.get(CONVERSATION_KEY).cloned();
+        assert!(written.is_some(), "the first frame stores the conversation");
+
+        // Nothing moved, so the value the host holds is left exactly as it is.
+        settings.insert(CONVERSATION_KEY.to_owned(), json!("untouched"));
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert_eq!(
+            settings.get(CONVERSATION_KEY),
+            Some(&json!("untouched")),
+            "a settled chat was written again"
+        );
+
+        // A turn that arrives is written.
+        plugin.agent.turns.push(Turn::Assistant {
+            text: "hi".to_owned(),
+            stopped: false,
+        });
+        eprintln!(
+            "DBG turns={} saved={:?} stamp={} working={}",
+            plugin.agent.turns.len(),
+            plugin.conversation_saved,
+            plugin.conversation_stamp(),
+            plugin.working()
+        );
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+
+        assert_ne!(settings.get(CONVERSATION_KEY), Some(&json!("untouched")));
+    }
+
+    #[test]
+    fn a_reply_that_grows_moves_the_conversation_stamp() {
+        let mut plugin = AiAgent::default();
+        let settled = plugin.conversation_stamp();
+        plugin.agent.turns.push(Turn::Assistant {
+            text: "one".to_owned(),
+            stopped: false,
+        });
+        let first = plugin.conversation_stamp();
+        assert_ne!(first, settled, "a new turn is a change");
+        plugin.agent.turns[0] = Turn::Assistant {
+            text: "one two".to_owned(),
+            stopped: false,
+        };
+        let grown = plugin.conversation_stamp();
+        assert_ne!(grown, first, "a reply that grows is a change");
+        // The same words again are not a change, however often they are read.
+        assert_eq!(grown, plugin.conversation_stamp());
     }
 
     #[test]
@@ -8945,6 +9221,8 @@ mod tests {
                     ui,
                     &Palette::dark(),
                     &crate::ai_agent::markdown::blocks(&message),
+                    &mut Default::default(),
+                    0,
                     UserMeta {
                         attachments: 0,
                         terminal: true,
@@ -9004,6 +9282,8 @@ mod tests {
                             ui,
                             &palette,
                             &crate::ai_agent::markdown::blocks(&prompt),
+                            &mut Default::default(),
+                            0,
                             UserMeta::default(),
                             ("test", 0),
                         );
@@ -9063,6 +9343,8 @@ mod tests {
                     ui,
                     &Palette::dark(),
                     &crate::ai_agent::markdown::blocks(&prompt),
+                    &mut Default::default(),
+                    0,
                     UserMeta::default(),
                     ("test", 0),
                 )
@@ -9159,6 +9441,8 @@ mod tests {
                 ui,
                 &palette,
                 &crate::ai_agent::markdown::blocks("Agent response"),
+                &mut Default::default(),
+                0,
             );
         });
         let mut bubble = None;
@@ -9202,6 +9486,8 @@ mod tests {
                 ui,
                 &palette,
                 &crate::ai_agent::markdown::blocks("hello"),
+                &mut Default::default(),
+                0,
                 UserMeta::default(),
                 ("test", 0),
             );

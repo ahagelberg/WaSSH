@@ -1837,15 +1837,15 @@ impl Plugin for ServerMonitor {
             self.sampler.until_due()
         });
         view.persist(context);
-        context.set_value(
+        context.set_value_if_changed(
             RANGE_KEY,
             serde_json::Value::from(self.state.label()),
         );
-        context.set_value(
+        context.set_value_if_changed(
             PROCESS_SORT_KEY,
             serde_json::Value::from(self.state.sort.key()),
         );
-        context.set_value(
+        context.set_value_if_changed(
             PROCESS_SORT_DESC_KEY,
             serde_json::Value::Bool(self.state.descending),
         );
@@ -1887,7 +1887,7 @@ impl View {
             ("showProcesses", self.processes),
             ("showNetwork", self.network),
         ] {
-            context.set_value(key, serde_json::Value::Bool(value));
+            context.set_value_if_changed(key, serde_json::Value::Bool(value));
         }
     }
 }

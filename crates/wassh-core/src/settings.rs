@@ -111,6 +111,12 @@ pub struct AppSettings {
     pub reconnect_on_startup: bool,
     pub sidebar_collapsed: bool,
     pub enabled_plugins: Vec<String>,
+    /// Built-in plugins this file has already been offered.
+    ///
+    /// A plugin the app has never seen here shipped after the file was written, so it is
+    /// switched on once and recorded; one recorded here and missing from `enabled_plugins`
+    /// was turned off by the user and stays off.
+    pub known_plugins: Vec<String>,
     /// Per-plugin settings shown in Options.
     #[serde(default)]
     pub plugin_settings: PluginSettings,
@@ -128,6 +134,7 @@ impl Default for AppSettings {
             reconnect_on_startup: true,
             sidebar_collapsed: false,
             enabled_plugins: Vec::new(),
+            known_plugins: Vec::new(),
             plugin_settings: PluginSettings::new(),
             tunnel_templates: Vec::new(),
             session_style_defaults: SessionStyleDefaults::default(),
@@ -144,6 +151,8 @@ impl AppSettings {
         self.session_style_defaults = self.session_style_defaults.normalized();
         self.enabled_plugins.sort();
         self.enabled_plugins.dedup();
+        self.known_plugins.sort();
+        self.known_plugins.dedup();
         // A plugin that is switched off keeps its saved values but they are no
         // longer reachable, so drop the empty maps either way.
         self.plugin_settings.retain(|_, values| !values.is_empty());

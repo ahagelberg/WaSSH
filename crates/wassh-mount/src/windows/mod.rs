@@ -1,8 +1,7 @@
 //! Serving a [`RemoteFs`] as a Windows drive or directory, through WinFsp.
 //!
-//! WinFsp is loaded by name at run time (`winfsp-x64.dll`, which its installer places in
-//! `System32`), so the crate builds without the WinFsp SDK and starts without WinFsp until
-//! something is mounted.
+//! WinFsp is loaded at run time, from the registry entry its installer writes, so the crate
+//! builds without the WinFsp SDK and starts without WinFsp until something is mounted.
 //!
 //! The callbacks WinFsp dispatches are thin: they look their driver up by the file system
 //! pointer WinFsp hands them, convert a Windows path into a remote one, and hand the work to
@@ -52,20 +51,26 @@ pub struct Mount {
     stopped: bool,
 }
 
-// SAFETY: the mount is a WinFsp handle the process owns; it is only ever stopped from the
-// thread that started it, and its callbacks synchronise through the driver registry.
+// SAFETY: the mount is a WinFsp handle the process owns. WinFsp's dispatcher and its volume
+// are not tied to a thread, so the handle can be stopped from any one of them; the callbacks
+// reach their filesystem through the driver registry, which is behind a mutex.
 unsafe impl Send for Mount {}
 
 impl Mount {
     /// Serve `remote` at `mount_point`, which is a drive letter (`X:`) or an empty directory.
     ///
-    /// The directory has to exist; WinFsp creates a junction inside it.
+    /// `root` is the remote folder the mount shows; everything below it appears at the mount's
+    /// root. The directory has to exist; WinFsp creates a junction inside it.
     pub fn start(
         remote: Arc<dyn RemoteFs>,
         label: &str,
         mount_point: &str,
+        root: &str,
     ) -> Result<Self, MountError> {
         let api = api()?;
+        let Some(root) = remote_path(root) else {
+            return Err(format!("{root} is not a folder on the remote host"));
+        };
         let params = abi::VolumeParams::new("WaSSH");
         let interface: &'static abi::FileSystemInterface =
             Box::leak(Box::new(callbacks()));
@@ -84,29 +89,28 @@ impl Mount {
         let driver = Arc::new(Driver {
             remote,
             label: label.to_owned(),
+            root,
         });
         if let Ok(mut table) = drivers().lock() {
             table.insert(key, driver);
         }
         let point = abi::wide(mount_point);
-        // The dispatcher must be up before the mount point exists: the moment a drive letter
-        // appears, filters and the shell may open it, and a request arriving before the
-        // dispatcher runs leaves the volume unusable.
-        // SAFETY: `file_system` is the live handle from above; zero asks WinFsp for its own
-        // dispatcher thread count.
-        let status = unsafe { (api.start_dispatcher)(file_system, 0) };
-        if status != abi::STATUS_SUCCESS {
-            retire(file_system, key);
-            return Err(format!(
-                "WinFsp could not start the filesystem (status {status:#010x})"
-            ));
-        }
-        // SAFETY: as above, and `point` outlives the call.
+        // The mount point comes up before the dispatcher runs, which is the order WinFsp's own
+        // samples use: the volume object is already serving when the first request arrives.
+        // SAFETY: `file_system` is the live handle from above, and `point` outlives the call.
         let status = unsafe { (api.set_mount_point)(file_system, point.as_ptr()) };
         if status != abi::STATUS_SUCCESS {
             retire(file_system, key);
             return Err(format!(
                 "WinFsp could not mount at {mount_point} (status {status:#010x}); is it in use?"
+            ));
+        }
+        // SAFETY: as above; zero asks WinFsp for its own dispatcher thread count.
+        let status = unsafe { (api.start_dispatcher)(file_system, 0) };
+        if status != abi::STATUS_SUCCESS {
+            retire(file_system, key);
+            return Err(format!(
+                "WinFsp could not start the filesystem (status {status:#010x})"
             ));
         }
         Ok(Self {
@@ -133,12 +137,11 @@ impl Mount {
         }
         self.stopped = true;
         if let Ok(api) = api() {
-            // SAFETY: `file_system` is live until `retire`, and the order is the one WinFsp
-            // documents: stop new requests, drain the dispatcher, then delete the object.
-            unsafe {
-                (api.remove_mount_point)(self.file_system);
-                (api.stop_dispatcher)(self.file_system);
-            }
+            // SAFETY: `file_system` is live until `retire`. The dispatcher stops first, the
+            // way WinFsp's own sample does it, so no callback is still running when the
+            // volume is taken down and no request is left waiting for an answer that never
+            // comes; the mount point goes with `delete` below.
+            unsafe { (api.stop_dispatcher)(self.file_system) };
         }
         retire(self.file_system, self.key);
     }
@@ -158,6 +161,23 @@ fn retire(file_system: *mut c_void, key: usize) {
     }
     if let Ok(mut table) = drivers().lock() {
         table.remove(&key);
+    }
+    if let Ok(mut table) = handles().lock() {
+        for entry in table.slots.iter_mut() {
+            if entry
+                .open
+                .as_ref()
+                .is_some_and(|open| open.context.owner == key)
+            {
+                entry.open = None;
+            }
+        }
+        let open_slots: Vec<bool> = table
+            .slots
+            .iter()
+            .map(|slot| slot.open.is_some())
+            .collect();
+        table.by_path.retain(|_, slot| open_slots[*slot]);
     }
 }
 
@@ -182,9 +202,12 @@ pub fn driver_state() -> DriverState {
 
 /// One open file or directory, as WinFsp holds it between callbacks.
 struct Context {
+    /// The filesystem that handed this out, so an unmount can drop what is left.
+    owner: usize,
     path: String,
-    file: Option<FileId>,
     is_dir: bool,
+    /// The remote handle of an open file, and the access it was opened with.
+    file: Mutex<Option<(FileId, OpenMode)>>,
     delete_on_close: AtomicBool,
 }
 
@@ -192,35 +215,42 @@ struct Context {
 struct Driver {
     remote: Arc<dyn RemoteFs>,
     label: String,
+    /// The remote folder the mount shows, as a remote path (`/srv/www`).
+    root: String,
 }
 
 impl Driver {
     /// The remote path a Windows path names, matching case when only case differs.
     ///
     /// Windows hands out whatever case the user or a program used, and a remote host may be
-    /// case-sensitive, so each part that is not found is looked up again without case.
+    /// case-sensitive, so each part that is not found is looked up again without case. The
+    /// walk starts at the folder the mount serves, not at the remote root.
     fn resolve(&self, windows_path: &str) -> FsResult<String> {
         let path = remote_path(windows_path).ok_or(FsError::NotFound)?;
-        let mut resolved = String::new();
+        let mut resolved = self.root.clone();
         for part in path.split('/').filter(|part| !part.is_empty()) {
-            let parent = if resolved.is_empty() {
-                "/"
-            } else {
-                resolved.as_str()
-            };
-            let candidate = child_path(parent, part);
+            let candidate = child_path(&resolved, part);
             resolved = match self.remote.stat(&candidate) {
                 Ok(_) => candidate,
                 Err(FsError::NotFound) => self
-                    .match_child(parent, part)
+                    .match_child(&resolved, part)
                     .ok_or(FsError::NotFound)?,
                 Err(other) => return Err(other),
             };
         }
-        Ok(if resolved.is_empty() {
-            "/".to_owned()
+        Ok(resolved)
+    }
+
+    /// The remote path a Windows path names, whether or not anything exists there yet.
+    ///
+    /// Creating and renaming name paths that are not there yet, so the parts are taken as
+    /// written instead of being looked up. `None` means the path climbs out of the mount.
+    fn remote_name(&self, windows_path: &str) -> Option<String> {
+        let path = remote_path(windows_path)?;
+        Some(if self.root == "/" {
+            path
         } else {
-            resolved
+            format!("{}{path}", self.root)
         })
     }
 
@@ -240,6 +270,63 @@ fn drivers() -> &'static Mutex<BTreeMap<usize, Arc<Driver>>> {
     DRIVERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// One slot a handle number names.
+struct Slot {
+    /// Counts the handles given out for this slot, so a number from an earlier one is told
+    /// apart from the handle that sits there now.
+    generation: u32,
+    open: Option<Open>,
+}
+
+/// One name this mount has open, and how many handles WinFsp holds on it.
+///
+/// WinFsp keeps one file context per file *node*, not per handle: every `Open` of a name
+/// answers the same context, and each handle it closes comes back to us with that context,
+/// so the count is what says when the remote file is really done with.
+struct Open {
+    context: Arc<Context>,
+    handles: usize,
+}
+
+/// Every handle WinFsp holds, by number.
+///
+/// WinFsp keeps whatever value `Open` and `Create` answer and gives it back to every later
+/// callback for that handle, so it is a number this filesystem chose, not an address: a
+/// number no memory is behind cannot be freed twice, and it cannot come to mean a different
+/// file while it is handed out, because a slot is only reused after its last handle closed.
+struct Handles {
+    slots: Vec<Slot>,
+    /// Where each open name is, so a second handle on it lands on the same context.
+    by_path: BTreeMap<String, usize>,
+}
+
+fn handles() -> &'static Mutex<Handles> {
+    static HANDLES: OnceLock<Mutex<Handles>> = OnceLock::new();
+    HANDLES.get_or_init(|| {
+        Mutex::new(Handles {
+            slots: Vec::new(),
+            by_path: BTreeMap::new(),
+        })
+    })
+}
+
+/// Bits of a handle number that name a slot; the rest name its generation.
+const SLOT_BITS: u32 = 20;
+const SLOT_MASK: usize = (1 << SLOT_BITS) - 1;
+/// Slots are never dropped while the mount lives, so this is how many names it can remember.
+const MAX_SLOTS: usize = SLOT_MASK;
+
+/// The handle number for `slot` in `generation`.
+fn handle_number(slot: usize, generation: u32) -> usize {
+    ((generation as usize) << SLOT_BITS) | (slot + 1)
+}
+
+/// The slot and generation a handle number names.
+fn handle_parts(handle: usize) -> Option<(usize, u32)> {
+    let slot = (handle & SLOT_MASK).checked_sub(1)?;
+    Some((slot, (handle >> SLOT_BITS) as u32))
+}
+
 /// The driver behind a callback's file system pointer.
 ///
 /// # Safety
@@ -255,19 +342,80 @@ unsafe fn driver_of(file_system: *mut abi::FileSystem) -> Option<Arc<Driver>> {
         .cloned()
 }
 
-/// The context behind a callback's file context pointer.
-///
-/// # Safety
-/// `context` must be one this filesystem handed out and WinFsp has not closed.
-unsafe fn context_of<'a>(context: *mut abi::FileContext) -> Option<&'a Context> {
-    if context.is_null() {
+/// The context behind a callback's handle, if it is still open.
+fn context_of(context: *mut abi::FileContext) -> Option<Arc<Context>> {
+    let (slot, generation) = handle_parts(context as usize)?;
+    let table = handles().lock().ok()?;
+    let entry = table.slots.get(slot)?;
+    if entry.generation != generation {
         return None;
     }
-    // SAFETY: the pointer came from `Box::into_raw` and is only freed in `close`.
-    Some(unsafe { &*context.cast::<Context>() })
+    entry.open.as_ref().map(|open| Arc::clone(&open.context))
+}
+
+/// Answer one more handle on a name that is already open.
+fn hand_out_existing(path: &str) -> Option<*mut c_void> {
+    let mut table = handles().lock().ok()?;
+    let slot = table.by_path.get(path).copied()?;
+    let entry = table.slots.get_mut(slot)?;
+    let open = entry.open.as_mut()?;
+    open.handles += 1;
+    Some(handle_number(slot, entry.generation) as *mut c_void)
+}
+
+/// Answer the first handle on `context`, which nothing else has open.
+fn hand_out(context: Context) -> Option<*mut c_void> {
+    let mut table = handles().lock().ok()?;
+    let slot = table
+        .slots
+        .iter()
+        .position(|slot| slot.open.is_none())
+        .unwrap_or(table.slots.len());
+    if slot >= MAX_SLOTS {
+        return None;
+    }
+    if slot == table.slots.len() {
+        table.slots.push(Slot {
+            generation: 1,
+            open: None,
+        });
+    } else {
+        let generation = table.slots[slot].generation.wrapping_add(1);
+        table.slots[slot].generation = if generation == 0 { 1 } else { generation };
+    }
+    table.by_path.insert(context.path.clone(), slot);
+    let number = handle_number(slot, table.slots[slot].generation);
+    table.slots[slot].open = Some(Open {
+        context: Arc::new(context),
+        handles: 1,
+    });
+    Some(number as *mut c_void)
+}
+
+/// Let go of one handle, answering the context when it was the last one for that name.
+///
+/// The name stays known after its last handle: WinFsp can hand a request to a file it has
+/// just closed, and an entry that is still here lets that request open the file again instead
+/// of failing the whole call.
+fn release(context: *mut abi::FileContext) -> Option<Arc<Context>> {
+    let (slot, generation) = handle_parts(context as usize)?;
+    let mut table = handles().lock().ok()?;
+    let entry = table.slots.get_mut(slot)?;
+    if entry.generation != generation {
+        return None;
+    }
+    let open = entry.open.as_mut()?;
+    open.handles = open.handles.saturating_sub(1);
+    if open.handles > 0 {
+        return None;
+    }
+    Some(Arc::clone(&open.context))
 }
 
 /// Run a callback body, turning a panic into a status instead of unwinding into WinFsp.
+///
+/// A panic that reaches the driver takes the whole process down, and a user's drive with it,
+/// so a callback answers "this call failed" and the drive stays up.
 fn guard(run: impl FnOnce() -> abi::NtStatus) -> abi::NtStatus {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
         .unwrap_or(abi::STATUS_UNEXPECTED_IO_ERROR)
@@ -313,9 +461,52 @@ fn file_info(attrs: &Attrs) -> abi::FileInfo {
     }
 }
 
-/// Wrap a context for WinFsp.
-fn hand_out(context: Context) -> *mut c_void {
-    Box::into_raw(Box::new(context)).cast()
+/// The rights this mount reports for every remote file.
+///
+/// The remote side carries no Windows ACLs, so the mount says what WinFsp's own samples say:
+/// full control for the system, its administrators and everyone else.
+const MOUNT_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)";
+
+/// The self-relative security descriptor [`security_by_name`] hands WinFsp, built once.
+///
+/// Windows runs an access check on every file it opens on the mount, so the descriptor has to
+/// be a real one: a buffer of zeroes has an unknown revision, and every open fails with
+/// "the revision level is unknown".
+fn mount_descriptor() -> Option<&'static [u8]> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::GetSecurityDescriptorLength;
+
+    static DESCRIPTOR: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    DESCRIPTOR
+        .get_or_init(|| {
+            let sddl = abi::wide(MOUNT_SDDL);
+            let mut descriptor = std::ptr::null_mut();
+            // SAFETY: the text is nul-terminated, and the call allocates the descriptor it
+            // hands back through the out-parameter.
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if converted == 0 {
+                return None;
+            }
+            // SAFETY: the call above returned a live self-relative descriptor.
+            let length = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+            // SAFETY: the descriptor is `length` bytes long, as it reported itself.
+            let bytes = unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), length) };
+            let bytes = bytes.to_vec();
+            // SAFETY: the descriptor came from the conversion, and is copied out by now.
+            unsafe { LocalFree(descriptor) };
+            Some(bytes)
+        })
+        .as_deref()
 }
 
 /// The callbacks this filesystem offers.
@@ -371,8 +562,8 @@ unsafe extern "C" fn security_by_name(
     file_system: *mut abi::FileSystem,
     file_name: *const u16,
     attributes: *mut u32,
-    _descriptor: *mut c_void,
-    _descriptor_size: *mut usize,
+    descriptor: *mut c_void,
+    descriptor_size: *mut usize,
 ) -> abi::NtStatus {
     guard(|| {
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
@@ -391,6 +582,28 @@ unsafe extern "C" fn security_by_name(
             // SAFETY: the out-pointer is WinFsp's own.
             unsafe { *attributes = file_info(&attrs).file_attributes };
         }
+        if descriptor.is_null() || descriptor_size.is_null() {
+            return abi::STATUS_SUCCESS;
+        }
+        let Some(descriptor_bytes) = mount_descriptor() else {
+            return abi::STATUS_UNSUCCESSFUL;
+        };
+        // SAFETY: WinFsp passes the capacity of the descriptor buffer it owns in `size`, and
+        // retries with the size reported back when it was too small.
+        let size = unsafe { &mut *descriptor_size };
+        if *size < descriptor_bytes.len() {
+            *size = descriptor_bytes.len();
+            return abi::STATUS_BUFFER_OVERFLOW;
+        }
+        // SAFETY: the buffer is at least `descriptor_bytes.len()` bytes, per the check above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                descriptor_bytes.as_ptr(),
+                descriptor.cast::<u8>(),
+                descriptor_bytes.len(),
+            );
+        }
+        *size = descriptor_bytes.len();
         abi::STATUS_SUCCESS
     })
 }
@@ -414,11 +627,10 @@ unsafe extern "C" fn create(
             return abi::STATUS_UNSUCCESSFUL;
         }
         let name = unsafe { abi::from_wide(file_name) };
-        let Some(path) = remote_path(&name) else {
+        let Some(path) = driver.remote_name(&name) else {
             return abi::STATUS_OBJECT_NAME_NOT_FOUND;
         };
-        let directory = create_options & abi::FILE_DIRECTORY_FILE != 0;
-        if directory {
+        if create_options & abi::FILE_DIRECTORY_FILE != 0 {
             if let Err(error) = driver.remote.mkdir(&path) {
                 return status(error);
             }
@@ -426,28 +638,70 @@ unsafe extern "C" fn create(
                 is_dir: true,
                 ..Attrs::default()
             });
-            unsafe { *context = hand_out(Context::directory(path)) };
+            let handed = match handle_for(&driver, file_system as usize, path, OpenMode::Read, true) {
+                Ok(handed) => handed,
+                Err(error) => return status(error),
+            };
+            unsafe { *context = handed };
             if !info.is_null() {
                 // SAFETY: the out-pointer is WinFsp's own.
                 unsafe { *info = file_info(&attrs) };
             }
             return abi::STATUS_SUCCESS;
         }
-        let file = match driver
-            .remote
-            .open(&path, mode_of(granted_access), true, false)
-        {
-            Ok(file) => file,
+        let handed = match handle_for(
+            &driver,
+            file_system as usize,
+            path,
+            mode_of(granted_access),
+            true,
+        ) {
+            Ok(handed) => handed,
             Err(error) => return status(error),
         };
-        let attrs = driver.remote.stat(&path).unwrap_or_default();
-        unsafe { *context = hand_out(Context::file(path, file)) };
+        let attrs = {
+            let Some(open) = context_of(handed) else {
+                return abi::STATUS_UNSUCCESSFUL;
+            };
+            driver.remote.stat(&open.path).unwrap_or_default()
+        };
+        unsafe { *context = handed };
         if !info.is_null() {
             // SAFETY: as above.
             unsafe { *info = file_info(&attrs) };
         }
         abi::STATUS_SUCCESS
     })
+}
+
+/// Take a handle on `path` for WinFsp, opening it on the remote side only when no other
+/// handle has it open already.
+///
+/// WinFsp keeps one file context per file node: two handles on the same name come back to the
+/// same context, and it is the last of them to close that ends the remote file.
+fn handle_for(
+    driver: &Driver,
+    owner: usize,
+    path: String,
+    mode: OpenMode,
+    create: bool,
+) -> FsResult<*mut c_void> {
+    if let Some(handed) = hand_out_existing(&path) {
+        return Ok(handed);
+    }
+    let attrs = match driver.remote.stat(&path) {
+        Ok(attrs) => Some(attrs),
+        // A name that is about to be created is a file: that is what `create` asked for.
+        Err(FsError::NotFound) if create => None,
+        Err(error) => return Err(error),
+    };
+    let context = if attrs.is_some_and(|attrs| attrs.is_dir) {
+        Context::directory(owner, path)
+    } else {
+        let file = driver.remote.open(&path, mode, create, false)?;
+        Context::file(owner, path, file, mode)
+    };
+    hand_out(context).ok_or(FsError::Unsupported)
 }
 
 unsafe extern "C" fn open(
@@ -474,18 +728,17 @@ unsafe extern "C" fn open(
             Ok(attrs) => attrs,
             Err(error) => return status(error),
         };
-        let entry = if attrs.is_dir {
-            Context::directory(path)
-        } else {
-            match driver
-                .remote
-                .open(&path, mode_of(granted_access), false, false)
-            {
-                Ok(file) => Context::file(path, file),
-                Err(error) => return status(error),
-            }
+        let handed = match handle_for(
+            &driver,
+            file_system as usize,
+            path,
+            mode_of(granted_access),
+            false,
+        ) {
+            Ok(handed) => handed,
+            Err(error) => return status(error),
         };
-        unsafe { *context = hand_out(entry) };
+        unsafe { *context = handed };
         if !info.is_null() {
             // SAFETY: the out-pointer is WinFsp's own.
             unsafe { *info = file_info(&attrs) };
@@ -506,16 +759,20 @@ unsafe extern "C" fn overwrite(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(file) = entry.file else {
+        if entry.is_dir {
             return abi::STATUS_FILE_IS_A_DIRECTORY;
+        }
+        let file = match entry.open_file(&*driver.remote, OpenMode::ReadWrite) {
+            Ok(file) => file,
+            Err(error) => return status(error),
         };
         if let Err(error) = driver.remote.set_len(file, 0) {
             return status(error);
         }
-        fill_info(&driver, entry, info)
+        fill_info(&driver, &entry, info)
     })
 }
 
@@ -528,7 +785,7 @@ unsafe extern "C" fn cleanup(
     let Some(driver) = (unsafe { driver_of(file_system) }) else {
         return;
     };
-    let Some(entry) = (unsafe { context_of(context) }) else {
+    let Some(entry) = context_of(context) else {
         return;
     };
     if flags & abi::FSP_CLEANUP_DELETE == 0 || !entry.delete_on_close.load(Ordering::SeqCst) {
@@ -542,17 +799,11 @@ unsafe extern "C" fn cleanup(
 }
 
 unsafe extern "C" fn close(file_system: *mut abi::FileSystem, context: *mut abi::FileContext) {
-    let driver = unsafe { driver_of(file_system) };
-    let entry = unsafe { context_of(context) };
-    if let (Some(driver), Some(entry)) = (driver, entry)
-        && let Some(file) = entry.file
-    {
-        let _ = driver.remote.close(file);
-    }
-    if !context.is_null() {
-        // SAFETY: this is the box `hand_out` created, and `close` is the only place that
-        // frees it.
-        drop(unsafe { Box::from_raw(context.cast::<Context>()) });
+    let Some(entry) = release(context) else {
+        return;
+    };
+    if let Some(driver) = unsafe { driver_of(file_system) } {
+        entry.close_file(&*driver.remote);
     }
 }
 
@@ -568,11 +819,15 @@ unsafe extern "C" fn read(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(file) = entry.file else {
+        if entry.is_dir {
             return abi::STATUS_FILE_IS_A_DIRECTORY;
+        }
+        let file = match entry.open_file(&*driver.remote, OpenMode::Read) {
+            Ok(file) => file,
+            Err(error) => return status(error),
         };
         let data = match driver.remote.read(file, offset, length) {
             Ok(data) => data,
@@ -608,15 +863,19 @@ unsafe extern "C" fn write(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(file) = entry.file else {
+        if entry.is_dir {
             return abi::STATUS_FILE_IS_A_DIRECTORY;
-        };
+        }
         if buffer.is_null() && length > 0 {
             return abi::STATUS_UNSUCCESSFUL;
         }
+        let file = match entry.open_file(&*driver.remote, OpenMode::ReadWrite) {
+            Ok(file) => file,
+            Err(error) => return status(error),
+        };
         // SAFETY: WinFsp passes a buffer of `length` bytes to write out.
         let data = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length as usize) };
         let written = match driver.remote.write(file, offset, data) {
@@ -627,7 +886,7 @@ unsafe extern "C" fn write(
             // SAFETY: the out-pointer is WinFsp's own.
             unsafe { *transferred = written };
         }
-        fill_info(&driver, entry, info)
+        fill_info(&driver, &entry, info)
     })
 }
 
@@ -640,15 +899,16 @@ unsafe extern "C" fn flush(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        if let Some(file) = entry.file
+        if !entry.is_dir
+            && let Ok(file) = entry.open_file(&*driver.remote, OpenMode::ReadWrite)
             && let Err(error) = driver.remote.flush(file)
         {
             return status(error);
         }
-        fill_info(&driver, entry, info)
+        fill_info(&driver, &entry, info)
     })
 }
 
@@ -661,10 +921,10 @@ unsafe extern "C" fn get_file_info(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        fill_info(&driver, entry, info)
+        fill_info(&driver, &entry, info)
     })
 }
 
@@ -682,7 +942,7 @@ unsafe extern "C" fn set_basic_info(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
         if last_access_time != 0 || last_write_time != 0 {
@@ -701,7 +961,7 @@ unsafe extern "C" fn set_basic_info(
                 return status(error);
             }
         }
-        fill_info(&driver, entry, info)
+        fill_info(&driver, &entry, info)
     })
 }
 
@@ -716,16 +976,20 @@ unsafe extern "C" fn set_file_size(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(file) = entry.file else {
+        if entry.is_dir {
             return abi::STATUS_FILE_IS_A_DIRECTORY;
+        }
+        let file = match entry.open_file(&*driver.remote, OpenMode::ReadWrite) {
+            Ok(file) => file,
+            Err(error) => return status(error),
         };
         if let Err(error) = driver.remote.set_len(file, new_size) {
             return status(error);
         }
-        fill_info(&driver, entry, info)
+        fill_info(&driver, &entry, info)
     })
 }
 
@@ -755,7 +1019,7 @@ unsafe extern "C" fn rename(
             Ok(path) => path,
             Err(error) => return status(error),
         };
-        let Some(to) = remote_path(&to) else {
+        let Some(to) = driver.remote_name(&to) else {
             return abi::STATUS_OBJECT_NAME_NOT_FOUND;
         };
         let existing = driver.resolve(&to).ok();
@@ -788,7 +1052,7 @@ unsafe extern "C" fn read_directory(
         let Some(driver) = (unsafe { driver_of(file_system) }) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
-        let Some(entry) = (unsafe { context_of(context) }) else {
+        let Some(entry) = context_of(context) else {
             return abi::STATUS_UNSUCCESSFUL;
         };
         if buffer.is_null() || transferred.is_null() {
@@ -804,14 +1068,18 @@ unsafe extern "C" fn read_directory(
             Ok(api) => api,
             Err(_) => return abi::STATUS_UNSUCCESSFUL,
         };
-        for (index, (name, attrs)) in entries.iter().enumerate() {
+        for (name, attrs) in &entries {            // The remote listing names the folder itself and its parent; Windows never shows
+            // either of them.
+            if name == "." || name == ".." {
+                continue;
+            }
             // A marker names the last entry the caller already has; nothing at or before it
             // is returned again.
             if !marker.is_empty() && name.as_str() <= marker.as_str() {
                 continue;
             }
             let mut block = vec![0u8; abi::dir_info_len(name)];
-            abi::write_dir_info(&mut block, &file_info(attrs), index as u64 + 1, name);
+            abi::write_dir_info(&mut block, &file_info(attrs), name);
             // SAFETY: `block` holds one complete entry for the buffer WinFsp provided, and
             // `transferred` tracks how much of that buffer is used.
             let added = unsafe {
@@ -826,6 +1094,10 @@ unsafe extern "C" fn read_directory(
                 break;
             }
         }
+        // The listing ends with a null entry; without it WinFsp reads past the last one.
+        // SAFETY: the buffer and its length are the ones WinFsp provided, and a null entry
+        // only advances the count.
+        unsafe { (api.add_dir_info)(std::ptr::null_mut(), buffer, length, transferred) };
         abi::STATUS_SUCCESS
     })
 }
@@ -836,7 +1108,7 @@ unsafe extern "C" fn set_delete(
     _file_name: *const u16,
     delete: u8,
 ) -> abi::NtStatus {
-    let Some(entry) = (unsafe { context_of(context) }) else {
+    let Some(entry) = context_of(context) else {
         return abi::STATUS_UNSUCCESSFUL;
     };
     entry.delete_on_close.store(delete != 0, Ordering::SeqCst);
@@ -857,23 +1129,55 @@ fn fill_info(driver: &Driver, entry: &Context, info: *mut abi::FileInfo) -> abi:
 }
 
 impl Context {
-    /// An open file.
-    fn file(path: String, file: FileId) -> Self {
+    /// A file this mount knows about, with `file` already open on the remote side.
+    fn file(owner: usize, path: String, file: FileId, mode: OpenMode) -> Self {
         Self {
+            owner,
             path,
-            file: Some(file),
             is_dir: false,
+            file: Mutex::new(Some((file, mode))),
             delete_on_close: AtomicBool::new(false),
         }
     }
 
-    /// An open directory.
-    fn directory(path: String) -> Self {
+    /// A directory, which has nothing open on the remote side.
+    fn directory(owner: usize, path: String) -> Self {
         Self {
+            owner,
             path,
-            file: None,
             is_dir: true,
+            file: Mutex::new(None),
             delete_on_close: AtomicBool::new(false),
+        }
+    }
+
+    /// The remote handle for the access `mode` needs, opening the file again when the handle
+    /// that was there has been let go or cannot do this.
+    ///
+    /// WinFsp may hand a request to a file it has already closed the last handle of, so a
+    /// file that is closed is remembered by its path and reopened here rather than failed.
+    fn open_file(&self, remote: &dyn RemoteFs, mode: OpenMode) -> FsResult<FileId> {
+        let mut held = self.file.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((file, held_mode)) = *held
+            && (!mode.reads() || held_mode.reads())
+            && (!mode.writes() || held_mode.writes())
+        {
+            return Ok(file);
+        }
+        if let Some((file, _)) = *held {
+            let _ = remote.close(file);
+            *held = None;
+        }
+        let file = remote.open(&self.path, mode, false, false)?;
+        *held = Some((file, mode));
+        Ok(file)
+    }
+
+    /// Let the remote side go of the file, keeping the name for a later request.
+    fn close_file(&self, remote: &dyn RemoteFs) {
+        let mut held = self.file.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((file, _)) = held.take() {
+            let _ = remote.close(file);
         }
     }
 }
@@ -903,7 +1207,6 @@ struct Api {
         *mut *mut c_void,
     ) -> abi::NtStatus,
     set_mount_point: unsafe extern "C" fn(*mut c_void, *const u16) -> abi::NtStatus,
-    remove_mount_point: unsafe extern "C" fn(*mut c_void),
     start_dispatcher: unsafe extern "C" fn(*mut c_void, u32) -> abi::NtStatus,
     stop_dispatcher: unsafe extern "C" fn(*mut c_void),
     delete: unsafe extern "C" fn(*mut c_void),
@@ -1013,7 +1316,6 @@ fn load() -> Result<Api, String> {
             version: symbol(module, "FspVersion")?,
             create: symbol(module, "FspFileSystemCreate")?,
             set_mount_point: symbol(module, "FspFileSystemSetMountPoint")?,
-            remove_mount_point: symbol(module, "FspFileSystemRemoveMountPoint")?,
             start_dispatcher: symbol(module, "FspFileSystemStartDispatcher")?,
             stop_dispatcher: symbol(module, "FspFileSystemStopDispatcher")?,
             delete: symbol(module, "FspFileSystemDelete")?,
@@ -1056,6 +1358,7 @@ mod tests {
         let driver = Arc::new(Driver {
             remote,
             label: "test".to_owned(),
+            root: "/".to_owned(),
         });
         drivers()
             .lock()
@@ -1319,6 +1622,70 @@ mod tests {
         assert_eq!(child_path("/etc", "hosts"), "/etc/hosts");
     }
 
+    #[test]
+    fn the_descriptor_the_mount_hands_windows_is_a_real_one() {
+        use windows_sys::Win32::Security::IsValidSecurityDescriptor;
+
+        let remote = Arc::new(MemoryFs::new());
+        let (fs, key) = install(remote.clone());
+        let root = abi::wide("\\");
+        let mut attributes = 0u32;
+        let mut buffer = vec![0u8; 1024];
+        let mut size = buffer.len();
+        // SAFETY: the pointers are live locals, and the buffer is WinFsp's kind of buffer.
+        let status = unsafe {
+            security_by_name(
+                fs,
+                root.as_ptr(),
+                &mut attributes,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        assert_eq!(status, abi::STATUS_SUCCESS);
+        assert_eq!(attributes, abi::FILE_ATTRIBUTE_DIRECTORY);
+        // SAFETY: the call filled `size` bytes of `buffer` with a descriptor.
+        assert!(unsafe { IsValidSecurityDescriptor(buffer.as_mut_ptr().cast()) } != 0);
+
+        let mut tight = vec![0u8; 8];
+        let mut needed = tight.len();
+        // SAFETY: as above; the buffer is deliberately too small.
+        let status = unsafe {
+            security_by_name(
+                fs,
+                root.as_ptr(),
+                &mut attributes,
+                tight.as_mut_ptr().cast(),
+                &mut needed,
+            )
+        };
+        assert_eq!(status, abi::STATUS_BUFFER_OVERFLOW);
+        assert_eq!(needed, size);
+        uninstall(key);
+    }
+
+    #[test]
+    fn a_mount_shows_only_the_folder_it_serves() {
+        let remote = Arc::new(MemoryFs::new());
+        remote.write("/srv/www/site/index.html", b"<html>");
+        remote.write("/srv/secret.txt", b"not this");
+        let driver = Driver {
+            remote: remote.clone(),
+            label: "test".to_owned(),
+            root: "/srv/www".to_owned(),
+        };
+        assert_eq!(driver.resolve("\\").expect("the mount root"), "/srv/www");
+        assert_eq!(
+            driver.resolve("\\site\\index.html").expect("inside the mount"),
+            "/srv/www/site/index.html"
+        );
+        assert_eq!(
+            driver.remote_name("\\new.txt").expect("a new name"),
+            "/srv/www/new.txt"
+        );
+        assert_eq!(driver.resolve("\\secret.txt"), Err(FsError::NotFound));
+    }
+
     /// A drive letter nothing is using.
     fn free_drive() -> String {
         for letter in b'D'..=b'Z' {
@@ -1341,6 +1708,7 @@ mod tests {
             remote.clone(),
             "wassh test",
             &point.to_string_lossy(),
+            "/",
         )
         .expect("mounted");
 
@@ -1369,11 +1737,107 @@ mod tests {
 
     #[test]
     #[ignore = "needs WinFsp installed on this machine"]
+    fn a_drive_serves_a_nested_tree_from_many_threads_at_once() {
+        let remote = Arc::new(MemoryFs::new());
+        remote.write("/sub/hello.txt", b"from the remote folder");
+        remote.write("/top.txt", b"top");
+        let drive = free_drive();
+        let mount = Mount::start(remote.clone(), "wassh test", &drive, "/").expect("mounted");
+
+        let names_of = |path: &str| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(path)
+                .expect("listing")
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut listed = names_of(&drive);
+        for _ in 0..50 {
+            if !listed.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            listed = names_of(&drive);
+        }
+        assert_eq!(listed, vec!["sub".to_owned(), "top.txt".to_owned()]);
+        assert_eq!(
+            names_of(&format!("{drive}\\sub")),
+            vec!["hello.txt".to_owned()]
+        );
+
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let drive = drive.clone();
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        assert_eq!(
+                            std::fs::read(format!("{drive}\\sub\\hello.txt")).expect("read"),
+                            b"from the remote folder"
+                        );
+                        assert!(names_of(&format!("{drive}\\sub")).contains(&"hello.txt".to_owned()));
+                        let scratch = format!("{drive}\\scratch-{worker}-{round}.txt");
+                        std::fs::write(&scratch, b"scratch").expect("write");
+                        assert_eq!(std::fs::read(&scratch).expect("read back"), b"scratch");
+                        std::fs::remove_file(&scratch).expect("delete");
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker");
+        }
+        mount.unmount();
+    }
+
+    #[test]
+    #[ignore = "needs WinFsp installed on this machine"]
+    fn a_mount_comes_down_on_another_thread() {
+        let remote = Arc::new(MemoryFs::new());
+        remote.write("/hello.txt", b"from the remote folder");
+        let drive = free_drive();
+        let mount = Mount::start(remote.clone(), "wassh test", &drive, "/").expect("mounted");
+        let path = format!("{drive}\\hello.txt");
+        for _ in 0..50 {
+            if std::fs::read(&path).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let reading = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let _ = std::fs::read(&path);
+                }
+            })
+        };
+
+        // The window takes a drive away while it may still be serving requests, so the mount
+        // has to stop from a thread that did not start it.
+        let teardown = std::thread::spawn(move || mount.unmount());
+        teardown.join().expect("teardown");
+        reading.join().expect("reader");
+
+        let mut free = false;
+        for _ in 0..50 {
+            free = !std::path::Path::new(&format!("{drive}\\")).exists();
+            if free {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(free, "{drive} is still taken after the mount came down");
+    }
+
+    #[test]
+    #[ignore = "needs WinFsp installed on this machine"]
     fn a_memory_filesystem_is_reachable_as_a_drive() {
         let remote = Arc::new(MemoryFs::new());
         remote.write("/hello.txt", b"from the remote folder");
         let drive = free_drive();
-        let mount = Mount::start(remote.clone(), "wassh test", &drive).expect("mounted");
+        let mount = Mount::start(remote.clone(), "wassh test", &drive, "/").expect("mounted");
 
         // The volume arrives asynchronously: give the OS a moment, then read it.
         let mut seen = None;

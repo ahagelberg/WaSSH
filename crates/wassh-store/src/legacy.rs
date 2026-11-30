@@ -28,6 +28,7 @@ const DEFAULT_ENABLED_PLUGINS: &[&str] = &[
     "ai-agent",
     "connection-logger",
     "docker-manager",
+    "mounts",
 ];
 
 fn decode_unencrypted_secret(encoded: &str) -> Option<String> {

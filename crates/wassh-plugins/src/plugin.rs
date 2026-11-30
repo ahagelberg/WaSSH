@@ -24,8 +24,10 @@ pub struct PluginContext<'a> {
     pub status: SessionStatus,
     /// Stored data for this plugin in this scope (a host or an ad-hoc tab).
     ///
-    /// A plugin may edit this map; the host persists it to
-    /// `plugin-<id>.<scope>.json` after the pane is drawn.
+    /// A plugin may edit this map; the host persists it to `plugin-<id>.<scope>.json` after
+    /// the pane is drawn. Values go through [`PluginContext::set_value`] and
+    /// [`PluginContext::set_text`]: the host counts those writes, and looks for changes only
+    /// when the count moved, so a map edited behind them is not saved.
     pub settings: &'a mut serde_json::Map<String, serde_json::Value>,
     /// Scope the data is filed under, shown in the pane for orientation.
     pub scope: String,
@@ -56,6 +58,21 @@ pub struct PluginContext<'a> {
     /// Mounts outlive a tab and are shared by every pane, so this is the app's list, not
     /// the pane's.
     pub mounts: Option<Rc<RefCell<dyn RemoteMounts>>>,
+}
+
+/// How many pane values have been written since the process started.
+///
+/// The host reads this around a plugin call: when it did not move, the pane wrote nothing
+/// and the host can skip looking at the pane's whole document for changes.
+static VALUE_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_write() {
+    VALUE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many pane values have been written since the process started.
+pub fn value_writes() -> u64 {
+    VALUE_WRITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl PluginContext<'_> {
@@ -95,6 +112,7 @@ impl PluginContext<'_> {
     /// Store any JSON value under `key`.
     pub fn set_value(&mut self, key: &str, value: serde_json::Value) {
         self.settings.insert(key.to_owned(), value);
+        note_write();
     }
 
     /// Store a text value under `key`.
@@ -103,6 +121,26 @@ impl PluginContext<'_> {
             key.to_owned(),
             serde_json::Value::String(value.into()),
         );
+        note_write();
+    }
+
+    /// Store any JSON value under `key`, if it is not already what the pane holds.
+    ///
+    /// A pane that mirrors a setting it also shows would otherwise write it on every
+    /// frame, which makes the host look at the whole pane document for nothing.
+    pub fn set_value_if_changed(&mut self, key: &str, value: serde_json::Value) {
+        if self.settings.get(key) == Some(&value) {
+            return;
+        }
+        self.set_value(key, value);
+    }
+
+    /// Store a text value under `key`, if it is not already what the pane holds.
+    pub fn set_text_if_changed(&mut self, key: &str, value: &str) {
+        if self.text(key) == Some(value) {
+            return;
+        }
+        self.set_text(key, value);
     }
 
     /// A secret setting's value, decrypted by the host.
@@ -643,5 +681,52 @@ mod tests {
         };
         assert!(!context.is_connected());
         assert_eq!(context.text("text"), Some("hello"));
+    }
+
+    /// A context over `settings`, for the tests below.
+    fn context<'a>(
+        settings: &'a mut serde_json::Map<String, serde_json::Value>,
+    ) -> PluginContext<'a> {
+        PluginContext {
+            palette: Palette::dark(),
+            host_label: "dev".to_owned(),
+            environment: "a test shell".to_owned(),
+            status: SessionStatus::Connected,
+            settings,
+            scope: "host-1".to_owned(),
+            session: None,
+            events: &[],
+            pending_input: Vec::new(),
+            repaint_after: None,
+            secrets: &EMPTY_SECRETS,
+            secret_writes: Vec::new(),
+            remote: None,
+            mounts: None,
+        }
+    }
+
+    #[test]
+    fn a_write_is_counted_and_an_unchanged_value_is_not() {
+        let mut settings = serde_json::Map::new();
+        let before = value_writes();
+        {
+            let mut context = context(&mut settings);
+            context.set_value_if_changed("a", serde_json::Value::Bool(true));
+        }
+        let after_first = value_writes();
+        assert_eq!(
+            after_first - before,
+            1,
+            "the first value was not counted as a write"
+        );
+        {
+            let mut context = context(&mut settings);
+            context.set_value_if_changed("a", serde_json::Value::Bool(true));
+        }
+        assert_eq!(
+            value_writes(),
+            after_first,
+            "a value that was already stored was counted as a write"
+        );
     }
 }

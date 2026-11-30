@@ -16,6 +16,8 @@ pub const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as NtStatus;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as NtStatus;
 pub const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as NtStatus;
 pub const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as NtStatus;
+pub const STATUS_BUFFER_OVERFLOW: NtStatus = 0x8000_0004u32 as NtStatus;
+pub const STATUS_INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as NtStatus;
 pub const STATUS_FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as NtStatus;
 pub const STATUS_UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9u32 as NtStatus;
 pub const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as NtStatus;
@@ -157,17 +159,16 @@ pub struct DirInfoHeader {
     pub reserved: [u8; 16],
 }
 
-/// Room a directory entry needs for `name`, padded the way WinFsp aligns entries.
+/// The bytes one directory entry needs: the fixed part and the name, nothing more.
+///
+/// WinFsp takes the entry's length from this, and the driver reads the name as everything
+/// past the fixed part, so padding here would show up as part of the file name.
 pub fn dir_info_len(name: &str) -> usize {
-    let mut size = std::mem::size_of::<DirInfoHeader>() + name.encode_utf16().count() * 2;
-    if !size.is_multiple_of(8) {
-        size += 8 - size % 8;
-    }
-    size
+    std::mem::size_of::<DirInfoHeader>() + name.encode_utf16().count() * 2
 }
 
 /// Fill one directory entry into `out`, which must be [`dir_info_len`] bytes long.
-pub fn write_dir_info(out: &mut [u8], info: &FileInfo, next_offset: u64, name: &str) {
+pub fn write_dir_info(out: &mut [u8], info: &FileInfo, name: &str) {
     let header = out.as_mut_ptr().cast::<DirInfoHeader>();
     // SAFETY: `out` is at least `size_of::<DirInfoHeader>()` bytes, which `dir_info_len`
     // guarantees, and every field written here is plain data.
@@ -176,7 +177,7 @@ pub fn write_dir_info(out: &mut [u8], info: &FileInfo, next_offset: u64, name: &
             size: out.len() as u16,
             padding: [0; 6],
             file_info: *info,
-            next_offset,
+            next_offset: 0,
             reserved: [0; 16],
         });
     }
@@ -423,17 +424,18 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_entry_is_aligned_and_carries_its_name() {
-        assert_eq!(dir_info_len("a"), 112);
+    fn a_directory_entry_carries_its_name_and_nothing_else() {
+        assert_eq!(dir_info_len("a"), 106);
+        assert_eq!(dir_info_len("hosts"), 114);
         let mut entry = vec![0u8; dir_info_len("hosts")];
         let info = FileInfo {
             file_size: 12,
             ..FileInfo::default()
         };
-        write_dir_info(&mut entry, &info, 3, "hosts");
+        write_dir_info(&mut entry, &info, "hosts");
         let header = unsafe { &*entry.as_ptr().cast::<DirInfoHeader>() };
         assert_eq!(header.size as usize, entry.len());
-        assert_eq!(header.next_offset, 3);
+        assert_eq!(header.next_offset, 0);
         assert_eq!(header.file_info.file_size, 12);
         let name: Vec<u16> = (104..114)
             .step_by(2)

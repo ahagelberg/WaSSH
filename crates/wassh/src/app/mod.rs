@@ -413,9 +413,20 @@ fn system_prefers_dark(ctx: &egui::Context) -> bool {
 /// When `main` started, for the cold-start measurement.
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// When the last frame was drawn, in milliseconds since [`PROCESS_START`].
+static LAST_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Record that the process is starting, so `--perf` measures from here.
 pub fn mark_process_start() {
     let _ = PROCESS_START.set(std::time::Instant::now());
+}
+
+/// Milliseconds since the process started.
+fn elapsed_ms() -> u64 {
+    PROCESS_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 /// The user's home directory, or the working directory when `HOME` is unset.
@@ -490,11 +501,28 @@ fn run_app(perf: bool, perf_tabs: usize) -> eframe::Result<()> {
         "wassh",
         options,
         Box::new(move |cc| {
+            watch_device_loss(cc);
             Ok(Box::new(Shell::new_with_probe(
                 cc, config, perf, perf_tabs, bounds,
             )))
         }),
     )
+}
+
+/// Report a lost GPU device, which egui-wgpu would otherwise only panic over.
+///
+/// The device goes when the driver resets, the display changes, or a frame is held off for
+/// too long; nothing here can bring it back, so the reason and the stall that came before it
+/// are what `eprintln!` is for.
+fn watch_device_loss(cc: &eframe::CreationContext<'_>) {
+    let Some(state) = cc.wgpu_render_state.as_ref() else {
+        return;
+    };
+    state.device.set_device_lost_callback(|reason, message| {
+        let last = LAST_FRAME_MS.load(std::sync::atomic::Ordering::Relaxed);
+        let stall = elapsed_ms().saturating_sub(last);
+        eprintln!("the GPU device was lost ({reason:?}) after {stall} ms without a frame: {message}");
+    });
 }
 
 /// Run through XWayland when one is available.
@@ -558,10 +586,16 @@ impl Shell {
 
     /// The constructor every other one funnels through.
     fn new_for_test(config: Option<Config>, perf: bool, perf_tabs: usize) -> Self {
-        let settings = config
+        let mut settings = config
             .as_ref()
             .map(|config| config.settings.get().clone())
             .unwrap_or_default();
+        // A built-in shipped after this file was written appears in no list, so it is
+        // switched on here — once, so a plugin the user turned off stays off.
+        let adopted = wassh_plugins::adopt_new_plugins(
+            &mut settings.enabled_plugins,
+            &mut settings.known_plugins,
+        );
         let hosts = config
             .as_ref()
             .map(|config| config.hosts.get().clone())
@@ -658,6 +692,10 @@ impl Shell {
             shell.toasts.push(ToastKind::Info, notice);
         }
         shell.migrate_plugin_secrets();
+        // A plugin adopted for the first time is kept for the next launch.
+        if adopted {
+            shell.write_settings();
+        }
         // The first frame that draws the agent expects the saved hosts to be there.
         shell.sync_remote();
         shell
@@ -682,16 +720,11 @@ impl Shell {
 
     fn persist_tabs(&mut self) {
         let snapshots = self.tab_snapshots();
-        if let Some(config) = self.config.as_mut() {
-            if let Err(error) = config.tabs.set(snapshots) {
-                self.toasts
-                    .push(ToastKind::Error, format!("could not stage tabs: {error}"));
-                return;
-            }
-            if let Err(error) = config.tabs.save() {
-                self.toasts
-                    .push(ToastKind::Error, format!("could not save tabs: {error}"));
-            }
+        if let Some(config) = self.config.as_mut()
+            && let Err(error) = config.tabs.set(snapshots)
+        {
+            self.toasts
+                .push(ToastKind::Error, format!("could not save tabs: {error}"));
         }
     }
 
@@ -1130,17 +1163,11 @@ impl Shell {
     /// Write `settings.json` without re-applying defaults to the open tabs.
     fn write_settings(&mut self) {
         self.touch_plugin_data();
-        if let Some(config) = self.config.as_mut() {
-            if let Err(error) = config.settings.set(self.settings.clone()) {
-                self.toasts.push(
-                    ToastKind::Error,
-                    format!("could not stage settings: {error}"),
-                );
-            }
-            if let Err(error) = config.settings.save() {
-                self.toasts
-                    .push(ToastKind::Error, format!("could not save settings: {error}"));
-            }
+        if let Some(config) = self.config.as_mut()
+            && let Err(error) = config.settings.set(self.settings.clone())
+        {
+            self.toasts
+                .push(ToastKind::Error, format!("could not save settings: {error}"));
         }
     }
 
@@ -1752,15 +1779,11 @@ impl Shell {
 
     fn persist_hosts(&mut self) {
         self.touch_plugin_data();
-        if let Some(config) = self.config.as_mut() {
-            if let Err(error) = config.hosts.set(self.hosts.clone()) {
-                self.toasts
-                    .push(ToastKind::Error, format!("could not stage hosts: {error}"));
-            }
-            if let Err(error) = config.hosts.save() {
-                self.toasts
-                    .push(ToastKind::Error, format!("could not save hosts: {error}"));
-            }
+        if let Some(config) = self.config.as_mut()
+            && let Err(error) = config.hosts.set(self.hosts.clone())
+        {
+            self.toasts
+                .push(ToastKind::Error, format!("could not save hosts: {error}"));
         }
     }
 
@@ -3358,6 +3381,7 @@ impl eframe::App for Shell {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        LAST_FRAME_MS.store(elapsed_ms(), std::sync::atomic::Ordering::Relaxed);
         self.frame(ui);
         if self.perf_probe {
             // The probe measures frames, not idle time: keep them coming.
