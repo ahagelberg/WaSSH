@@ -60,19 +60,23 @@ pub struct PluginContext<'a> {
     pub mounts: Option<Rc<RefCell<dyn RemoteMounts>>>,
 }
 
-/// How many pane values have been written since the process started.
-///
-/// The host reads this around a plugin call: when it did not move, the pane wrote nothing
-/// and the host can skip looking at the pane's whole document for changes.
-static VALUE_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn note_write() {
-    VALUE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+// How many pane values have been written, per thread.
+//
+// The host reads this around a plugin call: when it did not move, the pane wrote nothing
+// and the host can skip looking at the pane's whole document for changes. A pane is drawn
+// and polled on the window's thread, so counting per thread is what the host measures —
+// and it keeps one pane's writes from being seen while another pane is being measured.
+thread_local! {
+    static VALUE_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many pane values have been written since the process started.
+fn note_write() {
+    VALUE_WRITES.set(VALUE_WRITES.get() + 1);
+}
+
+/// How many pane values have been written on this thread.
 pub fn value_writes() -> u64 {
-    VALUE_WRITES.load(std::sync::atomic::Ordering::Relaxed)
+    VALUE_WRITES.get()
 }
 
 impl PluginContext<'_> {

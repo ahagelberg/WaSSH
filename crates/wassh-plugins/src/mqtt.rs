@@ -1324,25 +1324,29 @@ impl Plugin for MqttAnalyser {
         let room = (width - SPLITTER_WIDTH).max(PANE_MIN_WIDTH * 2.0);
         let tree_width = (room * ratio).clamp(PANE_MIN_WIDTH, room - PANE_MIN_WIDTH);
         let detail_width = (room - tree_width).max(PANE_MIN_WIDTH);
+        // The composer and the saved messages sit under both panes, across the whole
+        // panel, so a payload is written in the full width instead of the detail pane's.
+        let publish_height = self.publish_height(width, height);
+        let split_height = (height - publish_height).max(0.0);
 
         self.refresh_lines();
-        self.handle_keys(ui, tree_width, height);
+        self.handle_keys(ui, tree_width, split_height);
 
         ui.horizontal_top(|ui| {
             // `.mqtt-split` has no gap: the splitter divides the two panes.
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.allocate_ui_with_layout(
-                Vec2::new(tree_width, height),
+                Vec2::new(tree_width, split_height),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(tree_width);
-                    ui.set_height(height);
-                    self.draw_topics(ui, &palette, height);
+                    ui.set_height(split_height);
+                    self.draw_topics(ui, &palette, split_height);
                 },
             );
 
             let (rect, response) = ui.allocate_exact_size(
-                Vec2::new(SPLITTER_WIDTH, height),
+                Vec2::new(SPLITTER_WIDTH, split_height),
                 Sense::click_and_drag(),
             );
             if response.hovered() || response.dragged() {
@@ -1361,15 +1365,27 @@ impl Plugin for MqttAnalyser {
             }
 
             ui.allocate_ui_with_layout(
-                Vec2::new(detail_width, height),
+                Vec2::new(detail_width, split_height),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(detail_width);
-                    ui.set_height(height);
-                    self.draw_details(ui, &palette, detail_width, height);
+                    ui.set_height(split_height);
+                    self.draw_details(ui, &palette, detail_width, split_height);
                 },
             );
         });
+
+        if publish_height > 0.0 {
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, publish_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.set_height(publish_height);
+                    self.draw_publish(ui, &palette, width, publish_height);
+                },
+            );
+        }
 
         self.draw_menus(ui, &palette);
         self.saved_dialog(ui, &palette);
@@ -1508,28 +1524,17 @@ impl MqttAnalyser {
 
     // --- details -------------------------------------------------------
 
-    /// The right-hand pane: `.mqtt-detail-meta`, `.mqtt-history` and, pinned to
-    /// the bottom, `.mqtt-publish` (which also holds the saved messages).
+    /// The right-hand pane above the publish band: `.mqtt-detail-meta` and `.mqtt-history`.
     fn draw_details(&mut self, ui: &mut Ui, palette: &Palette, width: f32, height: f32) {
         pane_label(ui, palette, "Details");
-        let publish_height = self.publish_height(width, height);
-        let upper = (height - PANE_LABEL_HEIGHT - publish_height).max(0.0);
+        let body = (height - PANE_LABEL_HEIGHT).max(0.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(width, upper),
+            Vec2::new(width, body),
             Layout::top_down(Align::Min),
             |ui| {
                 ui.set_width(width);
-                ui.set_height(upper);
-                self.draw_detail_body(ui, palette, upper);
-            },
-        );
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, publish_height),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(width);
-                ui.set_height(publish_height);
-                self.draw_publish(ui, palette, width, publish_height);
+                ui.set_height(body);
+                self.draw_detail_body(ui, palette, body);
             },
         );
     }
@@ -3478,6 +3483,61 @@ mod tests {
             (splitter.left() - expected).abs() < 2.0,
             "divider at {}, expected near {expected}",
             splitter.left()
+        );
+    }
+
+    #[test]
+    fn the_publish_band_spans_the_whole_panel() {
+        let mut plugin = MqttAnalyser {
+            topics: topics(&[("a/one", 1)]),
+            ..MqttAnalyser::default()
+        };
+        let ctx = egui::Context::default();
+        let mut settings = serde_json::Map::new();
+        let mut access = FakeBroker::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(900.0, 700.0));
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            (texts, rects) = frame_shapes(
+                &ctx,
+                &mut plugin,
+                &mut access,
+                &mut settings,
+                SessionStatus::Disconnected,
+                screen,
+                Vec::new(),
+            );
+        }
+        let at = |label: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{label} not painted"))
+        };
+        let splitter = rects
+            .iter()
+            .find(|rect| (rect.width() - SPLITTER_WIDTH).abs() < 0.1 && rect.height() > 100.0)
+            .unwrap_or_else(|| panic!("no splitter in {rects:?}"));
+
+        // The composer starts at the panel's own left margin, under the topic tree, and the
+        // two panes above it stop where it begins.
+        assert!(
+            at("PUBLISH").left() < splitter.left(),
+            "the publish band starts at {}, the splitter at {}",
+            at("PUBLISH").left(),
+            splitter.left()
+        );
+        assert!(
+            (at("PUBLISH").left() - at("TOPICS").left() - PANE_GAP).abs() < 1.0,
+            "the band starts at the topic tree's own margin"
+        );
+        assert!(at("PUBLISH").top() > at("TOPICS").top());
+        assert!(at("PUBLISH").top() > at("DETAILS").top());
+        assert!(
+            splitter.bottom() < at("PUBLISH").top(),
+            "the splitter stops where the band begins"
         );
     }
 
