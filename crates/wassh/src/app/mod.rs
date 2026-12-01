@@ -3401,11 +3401,6 @@ impl eframe::App for Shell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         LAST_FRAME_MS.store(elapsed_ms(), std::sync::atomic::Ordering::Relaxed);
-        // A pane drag lasts as long as the pointer is held: letting go ends it, even when the
-        // docks were not on screen to see the release.
-        if self.dock_drag.is_some() && !ui.input(|input| input.pointer.any_down()) {
-            self.dock_drag = None;
-        }
         self.frame(ui);
         if self.perf_probe {
             // The probe measures frames, not idle time: keep them coming.
@@ -3616,6 +3611,12 @@ impl Shell {
         if self.restore_pending {
             self.finish_startup();
             ctx.request_repaint();
+        }
+        // A pane drag lasts as long as the pointer is held. The docks have had this frame by
+        // now, so a drag still here once the pointer is up was never seen being let go — the
+        // docks were not on screen — and ends instead of sticking to the next frame.
+        if self.dock_drag.is_some() && !ctx.input(|input| input.pointer.any_down()) {
+            self.dock_drag = None;
         }
         self.schedule_repaint(&ctx);
     }
@@ -3966,6 +3967,10 @@ mod tests {
 
     /// How long a test waits for its local shell to paint something.
     const SHELL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    /// How far to the right of a title's first pixel a drag presses, inside its header.
+    const TITLE_GRAB_X_PX: f32 = 2.0;
+    /// How far below a pane title a drag presses, taking that pane's top half.
+    const TITLE_GRAB_Y_PX: f32 = 4.0;
     /// Poll interval while waiting for the shell.
     const SHELL_POLL: std::time::Duration = std::time::Duration::from_millis(10);
     /// Frames egui needs to deliver a wheel delta it smooths out over several frames.
@@ -6368,6 +6373,67 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = run_shell(&mut shell, &ctx, 3);
         assert!(shell.dialogs.options.is_some());
+    }
+
+    /// Where the pane titled `title` has its title painted, which is inside its drag handle.
+    ///
+    /// A pane title is cut to fit, so a painted run that is a prefix of `title` counts; the
+    /// longest one is the pane's own title rather than a toolbar button that shares a word.
+    fn pane_title_at(rows: &[(i32, i32, String)], title: &str) -> egui::Pos2 {
+        let found = rows
+            .iter()
+            .filter(|(_, _, painted)| !painted.is_empty() && title.starts_with(painted))
+            .max_by_key(|(_, _, painted)| painted.chars().count())
+            .unwrap_or_else(|| panic!("no pane titled {title:?} on screen"));
+        egui::pos2(found.1 as f32 + TITLE_GRAB_X_PX, found.0 as f32 + TITLE_GRAB_Y_PX)
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_pane_dragged_onto_another_one_is_stacked_with_it() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        shell.open_local();
+        shell.sessions[0].open_plugin(PluginId::Scratchpad);
+        shell.sessions[0].open_plugin(PluginId::ServerMonitor);
+        let ctx = egui::Context::default();
+
+        // A header drag: press the title, move onto the other pane's top half, let go.
+        let rows = shell_rows(&mut shell, &ctx, Vec::new());
+        let from = pane_title_at(&rows, "Scratchpad");
+        let to = pane_title_at(&rows, "Server monitor");
+        shell_rows(
+            &mut shell,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), pointer_button(from, true)],
+        );
+        shell_rows(&mut shell, &ctx, vec![egui::Event::PointerMoved(to)]);
+        assert!(shell.dock_drag.is_some(), "the header drag did not start");
+        shell_rows(&mut shell, &ctx, Vec::new());
+        shell_rows(&mut shell, &ctx, vec![pointer_button(to, false)]);
+        assert!(shell.dock_drag.is_none(), "the drag outlived the release");
+
+        match shell.sessions[0].layout.right.as_ref().expect("right dock") {
+            wassh_core::LayoutNode::Split {
+                direction, a, b, ..
+            } => {
+                assert_eq!(
+                    *direction,
+                    wassh_core::SplitDirection::Column,
+                    "the dragged pane should sit above the one it was dropped on"
+                );
+                assert_eq!(a.plugin_ids(), vec!["scratchpad".to_owned()]);
+                assert_eq!(b.plugin_ids(), vec!["server-monitor".to_owned()]);
+            }
+            other => panic!("the release did not move the pane: {other:?}"),
+        }
     }
 }
 
