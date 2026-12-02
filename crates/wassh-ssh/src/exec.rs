@@ -30,14 +30,15 @@ pub(crate) async fn run(
         .await
         .map_err(|error| format!("running `{command}`: {error}"))?;
 
-    // A `sudo -S` preamble reads its password from stdin.
+    // A `sudo -S` preamble reads its password from stdin. The channel is closed for input
+    // either way: a command that reads stdin would wait forever on one left open.
     if let Some(input) = input {
         channel
             .data(input.as_bytes())
             .await
             .map_err(|error| format!("writing to `{command}`: {error}"))?;
-        let _ = channel.eof().await;
     }
+    let _ = channel.eof().await;
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();

@@ -85,6 +85,8 @@ pub const NO_NESTED_SUBAGENTS: &str = "Sub-agents cannot start sub-agents; do th
 pub const SUDO_AUTH_FAILED_MARKER: &str = "__WASSH_SUDO_FAILED__";
 /// What the user is told when `sudo` refused the password they typed.
 pub const SUDO_REFUSED: &str = "sudo refused the password.";
+/// Said on the sudo card when the password just tried was refused.
+pub const SUDO_RETRY: &str = "The password was refused. Try again, or Cancel to give up.";
 /// Said to the model when a command needed root it did not have.
 pub const SUDO_HINT: &str =
     "[This command needs root: call run_sudo with it so the user can type their password.]";
@@ -354,6 +356,32 @@ pub enum Phase {
 }
 
 /// What a pending tool waits on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SudoAttempt {
+    /// The call the password is for.
+    pub call: ApiToolCall,
+    /// The command it runs as root.
+    pub command: String,
+    /// Why the command needs root, when the model said.
+    pub reason: Option<String>,
+}
+
+impl SudoAttempt {
+    /// The prompt this attempt came from.
+    fn into_phase(self, refused: bool) -> Phase {
+        Phase::Sudo {
+            call: self.call,
+            command: self.command,
+            reason: if refused {
+                Some(SUDO_RETRY.to_owned())
+            } else {
+                self.reason
+            },
+        }
+    }
+}
+
+/// What a pending tool waits on.
 pub enum Waiting {
     /// A shell command on the session.
     Command {
@@ -363,6 +391,8 @@ pub enum Waiting {
         then: CommandThen,
         /// Saved host it ran on, when it is not this tab's own.
         host: Option<String>,
+        /// The sudo attempt behind it, when it ran with a password.
+        sudo: Option<SudoAttempt>,
     },
     /// A sub-agent, until it answers.
     Subagent {
@@ -1972,6 +2002,8 @@ impl Agent {
     fn poll_tool(&mut self, session: Session<'_, '_>) -> bool {
         enum Ready {
             Settle(String, String, bool),
+            /// Ask for the sudo password again: the one given was refused.
+            Sudo(SudoAttempt),
             /// Settle the tool call, then show the image to the model.
             SettleImage {
                 label: String,
@@ -1997,8 +2029,14 @@ impl Agent {
         let (call, turn) = (call.clone(), *turn);
         let ready = match waiting {
             Waiting::Script => return false,
-            Waiting::Command { key, then, host } => {
+            Waiting::Command {
+                key,
+                then,
+                host,
+                sudo,
+            } => {
                 let (key, then, host) = (key.clone(), then.clone(), host.clone());
+                let sudo = sudo.clone();
                 let (output, failure) = match session.as_ref() {
                     Some(access) => (
                         access.output(&key).cloned(),
@@ -2071,11 +2109,18 @@ impl Agent {
                             visible.push('\n');
                             visible.push_str(NO_MAP_HINT);
                         }
-                        Ready::Settle(
-                            self.turn_label(turn, &call),
-                            command_result_text(&visible, exit_code, truncated),
-                            exit_code.is_some_and(|code| code != 0) || refused_sudo,
-                        )
+                        // The wrapper prints a marker when `sudo` refused the password. The
+                        // call is not failed for it: the card goes back up, so a typo costs
+                        // another try instead of a new round trip to the model.
+                        if refused_sudo && let Some(attempt) = sudo {
+                            Ready::Sudo(attempt)
+                        } else {
+                            Ready::Settle(
+                                self.turn_label(turn, &call),
+                                command_result_text(&visible, exit_code, truncated),
+                                exit_code.is_some_and(|code| code != 0) || refused_sudo,
+                            )
+                        }
                     }
                     CommandThen::ScanSystem => {
                         let text = output
@@ -2440,6 +2485,10 @@ maxChars (cap {}) if the rest matters.]",
             Ready::Settle(label, output, failed) => {
                 self.phase = None;
                 self.settle(call, turn, label, output, failed, session);
+            }
+            Ready::Sudo(attempt) => {
+                // Nothing ran: the same call waits on a new password.
+                self.phase = Some(attempt.into_phase(true));
             }
             Ready::ReadRemote { path, max, then } => {
                 self.start_read(call, turn, path, max, then, session);
@@ -4850,6 +4899,12 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             return;
         };
         let prefix = self.scratch_prefix();
+        // A password just typed is held with the wait, so a refusal can ask again.
+        let sudo = sudo_stdin.as_ref().map(|_| SudoAttempt {
+            call: call.clone(),
+            command: command.clone(),
+            reason: None,
+        });
         match &sudo_stdin {
             Some(password) => {
                 let wrapped = wrap_command_with_sudo_in(self.cwd(), &prefix, &command);
@@ -4867,6 +4922,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 key: self.keys.exec.clone(),
                 then: CommandThen::Return,
                 host: self.active_host.clone(),
+                sudo,
             },
         });
     }
@@ -4903,6 +4959,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 key: self.keys.exec.clone(),
                 then: CommandThen::Return,
                 host: self.active_host.clone(),
+                sudo: None,
             },
         });
     }
@@ -4936,6 +4993,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 key: self.keys.probe.clone(),
                 then,
                 host: self.active_host.clone(),
+                sudo: None,
             },
         });
     }
@@ -7162,6 +7220,7 @@ mod tests {
                 key: "ai.run_command".to_owned(),
                 then: CommandThen::Return,
                 host: Some("db-1".to_owned()),
+                sudo: None,
             },
         });
         // A connection to another host, and everything that is not the shell, carries on.
@@ -9480,6 +9539,70 @@ Working directory is now /srv/app.
             "the password must not reach the command line"
         );
         assert_eq!(fake.stdin.last().map(String::as_str), Some("hunter2"));
+    }
+
+    #[test]
+    fn a_refused_sudo_password_asks_for_it_again() {
+        let mut agent = Agent::new();
+        let mut fake = FakeSession::default();
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.begin_tool(
+                ApiToolCall {
+                    id: "c1".to_owned(),
+                    name: TOOL_RUN_SUDO.to_owned(),
+                    arguments: r#"{"command":"systemctl restart nginx"}"#.to_owned(),
+                },
+                &mut session,
+            );
+        }
+        assert!(agent.sudo_prompt().is_some());
+
+        // The password is refused: the wrapper prints its marker and the command stops.
+        fake.answers.insert(
+            EXEC_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: format!("{SUDO_AUTH_FAILED_MARKER}\n__WASSH_STATUS:1__\n"),
+                stderr: String::new(),
+                code: Some(1),
+            },
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.submit_sudo("wrong", &mut session);
+            assert!(agent.poll(&mut session), "the refusal must be noticed");
+        }
+        assert_eq!(
+            agent.sudo_prompt(),
+            Some(("systemctl restart nginx", Some(SUDO_RETRY))),
+            "a refused password must ask again instead of failing the call"
+        );
+        match agent.turns.last() {
+            Some(Turn::Tool { output, .. }) => {
+                assert!(output.is_empty(), "the call is still waiting: {output}")
+            }
+            other => panic!("expected the waiting tool turn, got {other:?}"),
+        }
+
+        // The right password on the next try settles the call as usual.
+        fake.answers.insert(
+            EXEC_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "__WASSH_STATUS:0__\n".to_owned(),
+                stderr: String::new(),
+                code: Some(0),
+            },
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.submit_sudo("hunter2", &mut session);
+            assert!(agent.poll(&mut session));
+        }
+        assert!(agent.sudo_prompt().is_none(), "the prompt must close");
+        match agent.turns.last() {
+            Some(Turn::Tool { failed, .. }) => assert!(!failed, "the command ran this time"),
+            other => panic!("expected a settled tool turn, got {other:?}"),
+        }
     }
 
     #[test]

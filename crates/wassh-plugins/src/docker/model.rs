@@ -815,6 +815,8 @@ pub fn needs_root(text: &str) -> bool {
         "no askpass program specified",
         "not in the sudoers",
         "operation not permitted",
+        // What sudo says when the password it was given was wrong.
+        "sorry, try again",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -1859,6 +1861,8 @@ mod tests {
             "sudo: no tty present and no askpass program specified"
         ));
         assert!(needs_root("Error: must be run as root"));
+        // A password sudo refused asks again rather than failing the action.
+        assert!(needs_root("Sorry, try again.\nsudo: 1 incorrect password attempt"));
         assert!(!needs_root("No such container: web"));
     }
 }

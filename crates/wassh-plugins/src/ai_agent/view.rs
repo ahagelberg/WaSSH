@@ -8219,6 +8219,7 @@ mod tests {
                 key: "c1".to_owned(),
                 then: super::super::agent::CommandThen::Return,
                 host: None,
+                sudo: None,
             },
         });
         let texts = painted(&mut plugin);
