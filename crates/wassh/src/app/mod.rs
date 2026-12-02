@@ -6397,18 +6397,35 @@ mod tests {
         }
     }
 
+    /// The ids in the right dock, top to bottom, when it is a column of two panes.
+    fn right_dock_stack(shell: &Shell) -> Vec<String> {
+        match shell.sessions[0].layout.right.as_ref() {
+            Some(wassh_core::LayoutNode::Split {
+                direction: wassh_core::SplitDirection::Column,
+                a,
+                b,
+                ..
+            }) => {
+                let mut ids = a.plugin_ids();
+                ids.extend(b.plugin_ids());
+                ids
+            }
+            other => panic!("the release did not stack the panes: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_pane_dragged_onto_another_one_is_stacked_with_it() {
         let mut shell = Shell::new_with(Some(scratch_config()), false);
         shell.open_local();
-        shell.sessions[0].open_plugin(PluginId::Scratchpad);
-        shell.sessions[0].open_plugin(PluginId::ServerMonitor);
+        shell.sessions[0].open_plugin(PluginId::MqttAnalyser);
+        shell.sessions[0].open_plugin(PluginId::DockerManager);
         let ctx = egui::Context::default();
 
         // A header drag: press the title, move onto the other pane's top half, let go.
         let rows = shell_rows(&mut shell, &ctx, Vec::new());
-        let from = pane_title_at(&rows, "Scratchpad");
-        let to = pane_title_at(&rows, "Server monitor");
+        let from = pane_title_at(&rows, "MQTT");
+        let to = pane_title_at(&rows, "Docker");
         shell_rows(
             &mut shell,
             &ctx,
@@ -6416,24 +6433,42 @@ mod tests {
         );
         shell_rows(&mut shell, &ctx, vec![egui::Event::PointerMoved(to)]);
         assert!(shell.dock_drag.is_some(), "the header drag did not start");
-        shell_rows(&mut shell, &ctx, Vec::new());
-        shell_rows(&mut shell, &ctx, vec![pointer_button(to, false)]);
+        shell_rows(
+            &mut shell,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), pointer_button(to, false)],
+        );
         assert!(shell.dock_drag.is_none(), "the drag outlived the release");
+        assert_eq!(
+            right_dock_stack(&shell),
+            vec!["mqtt-analyser".to_owned(), "docker-manager".to_owned()],
+            "the dragged pane should sit above the one it was dropped on"
+        );
+    }
 
-        match shell.sessions[0].layout.right.as_ref().expect("right dock") {
-            wassh_core::LayoutNode::Split {
-                direction, a, b, ..
-            } => {
-                assert_eq!(
-                    *direction,
-                    wassh_core::SplitDirection::Column,
-                    "the dragged pane should sit above the one it was dropped on"
-                );
-                assert_eq!(a.plugin_ids(), vec!["scratchpad".to_owned()]);
-                assert_eq!(b.plugin_ids(), vec!["server-monitor".to_owned()]);
-            }
-            other => panic!("the release did not move the pane: {other:?}"),
-        }
+    #[test]
+    fn a_drag_whose_release_was_missed_still_lands_where_it_was_shown() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        shell.open_local();
+        shell.sessions[0].open_plugin(PluginId::MqttAnalyser);
+        shell.sessions[0].open_plugin(PluginId::DockerManager);
+        let ctx = egui::Context::default();
+        let rows = shell_rows(&mut shell, &ctx, Vec::new());
+        let to = pane_title_at(&rows, "Docker");
+
+        // The drag is in flight, the pointer is where it was let go, and no frame since has
+        // carried the release: the drop must still happen rather than wait for the button.
+        shell.dock_drag = Some(wassh_ui::DockDrag {
+            plugin_id: "mqtt-analyser".to_owned(),
+            from_pane: true,
+            cancelled: false,
+        });
+        shell_rows(&mut shell, &ctx, vec![egui::Event::PointerMoved(to)]);
+        assert!(shell.dock_drag.is_none(), "the drag did not end");
+        assert_eq!(
+            right_dock_stack(&shell),
+            vec!["mqtt-analyser".to_owned(), "docker-manager".to_owned()],
+        );
     }
 }
 

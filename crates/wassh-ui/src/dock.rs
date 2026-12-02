@@ -371,6 +371,7 @@ pub fn dock_layout(
 
         let mut child = ui.new_child(
             UiBuilder::new()
+                .id_salt(("wassh-dock-edge", edge.key()))
                 .max_rect(pane_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
@@ -395,6 +396,7 @@ pub fn dock_layout(
         .rect_filled(remaining, 0.0, to_color32(palette.bg_term));
     let mut terminal_ui = ui.new_child(
         UiBuilder::new()
+            .id_salt("wassh-dock-terminal")
             .max_rect(remaining)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
@@ -423,9 +425,18 @@ pub fn dock_layout(
 
     // A drag that ends over another pane moves the pane there, over a border band docks it
     // on that edge, and anywhere else floats it. Escape calls the whole move off.
-    let released = ui.input(|input| input.pointer.any_released());
+    //
+    // The end is "the pointer is up", not only "this frame carries the release": a frame can
+    // pass without the release event while the button is already up, and a drag must still
+    // land where the preview showed it rather than waiting for a button that never comes back.
+    let down = ui.input(|input| input.pointer.any_down());
+    let pointer = ui.input(|input| {
+        input
+            .pointer
+            .interact_pos()
+            .or_else(|| input.pointer.latest_pos())
+    });
     if let Some(current) = drag.as_mut() {
-        let pointer = ui.input(|input| input.pointer.interact_pos());
         current.cancelled |= ui.input(|input| input.key_pressed(egui::Key::Escape));
         let target = if current.cancelled {
             None
@@ -445,7 +456,7 @@ pub fn dock_layout(
                 egui::Stroke::new(1.0, to_color32(palette.accent)),
                 egui::StrokeKind::Inside,
             );
-            if released {
+            if !down {
                 let plugin_id = drag.take().map(|drag| drag.plugin_id);
                 if let Some(plugin_id) = plugin_id {
                     actions.push(DockAction::Drop {
@@ -456,7 +467,7 @@ pub fn dock_layout(
             }
         }
     }
-    if released {
+    if !down {
         // Letting go ends the drag wherever it happened; a cancelled one ends there too.
         *drag = None;
     }
@@ -890,6 +901,7 @@ fn draw_pane(ui: &mut Ui, pen: &mut Pen<'_>, plugin_id: &str, rect: Rect) {
     }
     let mut child = ui.new_child(
         UiBuilder::new()
+            .id_salt(("wassh-dock-pane", plugin_id))
             .max_rect(body)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
@@ -1214,6 +1226,69 @@ mod tests {
         }
     }
 
+    /// A pane whose body holds a scroll area, the way the real ones do.
+    struct ScrollPane;
+
+    impl DockContent for ScrollPane {
+        fn terminal(&mut self, _ui: &mut Ui) {}
+
+        fn pane(&mut self, ui: &mut Ui, _plugin_id: &str) {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label("body");
+            });
+        }
+
+        fn pane_title(&self, _plugin_id: &str) -> String {
+            "Pane".to_owned()
+        }
+    }
+
+    #[test]
+    fn two_panes_do_not_share_widget_ids() {
+        let mut layout = TabPluginLayout::default();
+        layout.dock_on_edge("sftp", DockEdge::Right, None);
+        layout.split_leaf("sftp", LeafZone::Bottom, "monitor");
+        let palette = Palette::dark();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let mut drag = None;
+        let mut content = ScrollPane;
+        let mut clashes = Vec::new();
+        // egui reports a clashing id in the pass that uses it twice, and paints the report
+        // into the debug layer of that pass.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                dock_layout(ui, &palette, &mut layout, &mut content, &mut drag);
+            });
+            for clipped in std::mem::take(&mut output.shapes) {
+                if let egui::Shape::Text(text) = clipped.shape
+                    && text.galley.text().contains('\u{1F525}')
+                {
+                    clashes.push(text.galley.text().to_owned());
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            clashes.is_empty(),
+            "two panes reused the same widget ids: {clashes:?}"
+        );
+    }
+
+    /// A primary-button event at the frame's centre.
+    fn pointer_button(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: area().center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     #[test]
     fn escape_calls_the_drag_off() {
         let mut drag = Some(DockDrag {
@@ -1228,11 +1303,35 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let actions = frame_with_drag(vec![escape], &mut drag);
+        // Escape while the button is still held: the drag is marked, not dropped.
+        let actions = frame_with_drag(vec![pointer_button(true), escape], &mut drag);
         assert!(actions.is_empty(), "nothing is dropped: {actions:?}");
         assert!(
             drag.as_ref().is_some_and(|drag| drag.cancelled),
             "Escape must call the drag off"
+        );
+        // Letting go ends it without moving anything.
+        let actions = frame_with_drag(vec![pointer_button(false)], &mut drag);
+        assert!(actions.is_empty(), "a cancelled drag drops nothing: {actions:?}");
+        assert!(drag.is_none(), "the cancelled drag outlived the release");
+    }
+
+    #[test]
+    fn letting_go_ends_a_drag_even_without_a_release_event() {
+        // A frame can pass with the button already up and no release in it; the drag must
+        // end (and drop where the preview showed) instead of waiting for one.
+        let mut drag = Some(DockDrag {
+            plugin_id: "monitor".to_owned(),
+            from_pane: false,
+            cancelled: false,
+        });
+        let actions = frame_with_drag(vec![egui::Event::PointerMoved(area().center())], &mut drag);
+        assert!(drag.is_none(), "the drag outlived the pointer");
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, DockAction::Drop { .. })),
+            "the drop was lost: {actions:?}"
         );
     }
 
