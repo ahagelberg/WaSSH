@@ -591,7 +591,10 @@ more needs approval)."),
         TOOL_SPAWN_SUBAGENT => (
             json!({
                 "title": string("Short name for the sub-agent, shown in the chat list."),
-                "prompt": string("The whole task, as if the user had typed it to a fresh agent.")
+                "prompt": string("The whole task, as if the user had typed it to a fresh agent."),
+                "bot": string("Optional preset the work matches: code-review, testing, \
+security-audit or debugging. The bot brings its own method and tools, so tools is not needed \
+with it.")
             }),
             json!(["prompt"]),
         ),

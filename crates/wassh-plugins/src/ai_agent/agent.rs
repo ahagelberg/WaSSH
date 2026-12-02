@@ -646,6 +646,8 @@ pub struct Subagent {
     pub title: String,
     /// The task it was given.
     pub prompt: String,
+    /// Bot it runs as, by id, when one was named; shown with the chat and kept with it.
+    pub bot: Option<String>,
     /// Its own conversation.
     pub agent: Agent,
     /// How it ended, once it has.
@@ -669,6 +671,14 @@ impl Subagent {
     /// Whether it is still working.
     pub fn running(&self) -> bool {
         self.end.is_none()
+    }
+
+    /// The bot it runs as, by name, when it runs as one.
+    pub fn bot_name(&self) -> Option<&'static str> {
+        self.bot
+            .as_deref()
+            .and_then(super::bots::find)
+            .map(|bot| bot.name)
     }
 
     /// The last prose it wrote, capped for the transcript and the model.
@@ -775,6 +785,8 @@ pub struct SpawnRequest {
     pub prompt: String,
     /// Tools the task needs, by name; empty means the conversation's own loaded set.
     pub tools: Vec<&'static str>,
+    /// Bot the sub-agent runs as, when the call named one.
+    pub bot: Option<&'static str>,
 }
 
 /// Characters one request spends, by what carries them.
@@ -1096,6 +1108,8 @@ pub struct Agent {
     pub max_subagents: usize,
     /// Whether this conversation is itself a sub-agent.
     pub subagent: bool,
+    /// The bot this conversation runs as, when it is a worker a bot was named for.
+    pub bot: Option<&'static str>,
     /// Command cache keys, kept apart from every other agent's.
     pub keys: CommandKeys,
     /// A spawn the pane still has to launch.
@@ -4330,12 +4344,40 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                     .filter_map(tools::static_name)
                     .filter(|name| self.offers_tool(name))
                     .collect();
+                // A bot is a preset for a kind of task: the worker gets its brief and its
+                // tools. An id that is not one is refused with the ones that are.
+                let asked = arguments["bot"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let bot = if asked.is_empty() {
+                    None
+                } else {
+                    match super::bots::find(asked) {
+                        Some(bot) => Some(bot.id),
+                        None => {
+                            self.settle(
+                                call,
+                                turn,
+                                label,
+                                format!(
+                                    "There is no bot '{asked}'. The bots are: {}.",
+                                    super::bots::ids()
+                                ),
+                                true,
+                                session,
+                            );
+                            return;
+                        }
+                    }
+                };
                 self.spawn_request = Some(SpawnRequest {
                     call,
                     turn,
                     title,
                     prompt,
                     tools,
+                    bot,
                 });
             }
             TOOL_WAIT_SUBAGENT => {
@@ -4417,13 +4459,39 @@ task needs to load it, or call it from inside run_script with `await tools.{name
     /// It starts with this conversation's working directory, scopes, permissions and rules;
     /// the rules are re-read every frame, so later answers here reach it too.
     pub fn begin_subagent(&mut self, title: &str, prompt: &str, tools: &[&'static str]) -> usize {
+        self.begin_delegated(title, prompt, tools, None)
+    }
+
+    /// The same, for a task a bot runs: the preset decides the tools, and the worker's prompt
+    /// becomes the bot's brief and methods instead of the conversation's standing prompt.
+    pub fn begin_delegated(
+        &mut self,
+        title: &str,
+        prompt: &str,
+        tools: &[&'static str],
+        bot: Option<&'static str>,
+    ) -> usize {
         self.next_subagent += 1;
         let id = format!("{SUBAGENT_ID_PREFIX}-{}", self.next_subagent);
         let mut agent = self.child_agent();
         agent.subagent = true;
-        if !tools.is_empty() {
+        agent.bot = bot;
+        // What it holds: the list the call named, else the tools of the bot it runs as, else
+        // what this conversation carries. A bot's tools are filtered like any other, so a
+        // worker is never told it has what the host has switched off.
+        let handed: Vec<&'static str> = if !tools.is_empty() {
+            tools.to_vec()
+        } else if let Some(bot) = bot.and_then(super::bots::find) {
+            super::bots::tools(bot)
+                .into_iter()
+                .filter(|name| agent.offers_tool(name))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !handed.is_empty() || bot.is_some() {
             agent.loaded = Loaded::new();
-            agent.loaded.load(tools.iter().copied(), 0);
+            agent.loaded.load(handed, 0);
         }
         agent.keys = CommandKeys::subagent(&id);
         agent.push_user(prompt, UserMeta::default());
@@ -4431,6 +4499,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             id: id.clone(),
             title: title.to_owned(),
             prompt: prompt.to_owned(),
+            bot: bot.map(str::to_owned),
             agent,
             end: None,
             waiting_announced: false,
@@ -6172,6 +6241,7 @@ pub fn subagents_to_json(subagents: &[Subagent]) -> Vec<Value> {
                 "id": sub.id,
                 "title": sub.title,
                 "prompt": sub.prompt,
+                "bot": sub.bot,
                 "end": sub.end.map(SubagentEnd::as_str),
                 "turns": turns_to_json(&sub.agent.turns),
                 "history": history_to_json(&sub.agent.history),
@@ -6220,10 +6290,17 @@ pub fn subagents_from_json(value: Option<&Value>) -> Vec<Subagent> {
                 .as_str()
                 .and_then(SubagentEnd::parse)
                 .or(Some(SubagentEnd::Stopped));
+            // A bot whose id this build no longer has is stored as no bot rather than dropped.
+            let bot = row["bot"]
+                .as_str()
+                .and_then(super::bots::find)
+                .map(|bot| bot.id.to_owned());
+            agent.bot = bot.as_deref().and_then(super::bots::find).map(|bot| bot.id);
             Some(Subagent {
                 id: id.to_owned(),
                 title: row["title"].as_str().unwrap_or_default().to_owned(),
                 prompt: row["prompt"].as_str().unwrap_or_default().to_owned(),
+                bot,
                 agent,
                 end,
                 waiting_announced: false,
@@ -9770,6 +9847,85 @@ Working directory is now /srv/app.
             "two agents may run commands at once"
         );
         assert!(sub.running());
+    }
+
+    #[test]
+    fn a_spawn_can_name_a_bot_and_the_worker_runs_as_it() {
+        let mut agent = Agent::new();
+        when_offered(&mut agent, TOOL_SPAWN_SUBAGENT);
+        when_offered(&mut agent, TOOL_WEB_SEARCH);
+        let mut fake = FakeSession::default();
+        let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+        agent.begin_tool(
+            ApiToolCall {
+                id: "c1".to_owned(),
+                name: TOOL_SPAWN_SUBAGENT.to_owned(),
+                arguments: r#"{"title":"review the diff","prompt":"Review the uncommitted change.","bot":"code-review"}"#
+                    .to_owned(),
+            },
+            &mut session,
+        );
+        let spawn = agent.take_spawn_request().expect("a spawn");
+        assert_eq!(spawn.bot, Some("code-review"), "the bot did not travel");
+        let index = agent.begin_delegated(&spawn.title, &spawn.prompt, &spawn.tools, spawn.bot);
+        let sub = &agent.subagents[index];
+        assert_eq!(sub.bot.as_deref(), Some("code-review"));
+        assert_eq!(sub.bot_name(), Some("Code review"));
+        assert_eq!(sub.agent.bot, Some("code-review"), "the worker is not told");
+        assert!(
+            sub.agent.loaded.holds(TOOL_REMOTE_READ),
+            "the bot handed it no tool"
+        );
+        assert!(
+            !sub.agent.loaded.holds(TOOL_WEB_SEARCH),
+            "it carried this chat's loadout instead of the bot's"
+        );
+    }
+
+    #[test]
+    fn an_unknown_bot_is_refused_with_the_ones_that_exist() {
+        let mut agent = Agent::new();
+        when_offered(&mut agent, TOOL_SPAWN_SUBAGENT);
+        let mut fake = FakeSession::default();
+        let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+        agent.begin_tool(
+            ApiToolCall {
+                id: "c1".to_owned(),
+                name: TOOL_SPAWN_SUBAGENT.to_owned(),
+                arguments: r#"{"prompt":"Review it.","bot":"code-reveiw"}"#.to_owned(),
+            },
+            &mut session,
+        );
+        assert!(agent.take_spawn_request().is_none(), "a bad bot was spawned");
+        match agent.turns.last() {
+            Some(Turn::Tool {
+                output, failed, ..
+            }) => {
+                assert!(failed, "{output}");
+                assert!(output.contains("no bot 'code-reveiw'"), "{output}");
+                assert!(output.contains("code-review"), "{output}");
+            }
+            other => panic!("expected a tool turn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_named_tool_list_wins_over_the_bots_scopes() {
+        let mut agent = Agent::new();
+        let index = agent.begin_delegated(
+            "review",
+            "Review it.",
+            &[TOOL_REMOTE_READ],
+            Some("code-review"),
+        );
+        let sub = &agent.subagents[index];
+        assert!(sub.agent.loaded.holds(TOOL_REMOTE_READ), "the list was lost");
+        assert_eq!(
+            sub.agent.loaded.len(),
+            1,
+            "the bot's scopes were added to the list"
+        );
+        assert_eq!(sub.agent.bot, Some("code-review"), "the brief was dropped");
     }
 
     #[test]

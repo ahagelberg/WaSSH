@@ -185,6 +185,17 @@ pub fn find(id: &str) -> Option<&'static Scope> {
     SCOPES.iter().find(|scope| scope.id == id)
 }
 
+/// Every tool the scopes with these ids offer, in the order the ids are given.
+///
+/// A bot names the kinds of work its task needs, and its worker holds those tools instead of
+/// searching for them; ids this build does not know are skipped.
+pub fn tools_in(ids: &[&str]) -> Vec<&'static str> {
+    ids.iter()
+        .filter_map(|id| SCOPES.iter().find(|scope| scope.id == *id))
+        .flat_map(tools_of)
+        .collect()
+}
+
 /// The scope a tool belongs to.
 pub fn scope_of(tool: &str) -> Option<&'static Scope> {
     SCOPES.iter().find(|scope| {

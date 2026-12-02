@@ -1057,8 +1057,24 @@ fn build_request(
     environment: &str,
 ) -> CompletionRequest {
     agent.repair_history(context_window(settings, model));
-    let system = AiAgent::system_prompt(agent, settings, host, environment);
-    let offered = tools::offered(&agent.permissions, &agent.loaded, !agent.subagent, agent.plan);
+    // A worker is a bot on one task: it gets the bot's brief and method, not this
+    // conversation's standing prompt with the script API, tool guidance and map.
+    let system = if agent.subagent {
+        AiAgent::worker_prompt(agent, settings, host, environment)
+    } else {
+        AiAgent::system_prompt(agent, settings, host, environment)
+    };
+    let mut offered = tools::offered(&agent.permissions, &agent.loaded, !agent.subagent, agent.plan);
+    if agent.subagent {
+        // A worker's prompt carries no script API and no catalogue to search: it holds the
+        // tools its task needs and calls them directly.
+        offered.specs.retain(|spec| {
+            !matches!(
+                spec.get("name").and_then(Value::as_str),
+                Some(super::protocol::TOOL_RUN_SCRIPT | super::protocol::TOOL_SEARCH_TOOLS)
+            )
+        });
+    }
     let text = system.text();
     // Kept so compaction measures the scopes this conversation really carries.
     agent.prompt_chars = tools::prompt_chars(&offered.specs, &text);
@@ -1229,14 +1245,6 @@ impl AiAgent {
         environment: &str,
     ) -> Prompt {
         let mut stable = Vec::new();
-        if agent.subagent {
-            stable.push(
-                "You are a sub-agent that another agent delegated one task to. Work that task \
-through to an answer, then reply with a concise summary of what you found or did and stop. \
-You cannot ask the main conversation to do work for you and you cannot start sub-agents."
-                    .to_owned(),
-            );
-        }
         stable.extend([
             format!(
                 "You are an AI development agent connected to the active WaSSH session \"{host}\"."
@@ -1261,6 +1269,28 @@ again by itself. Search before improvising in the shell."
             "- Ask before doing anything destructive or ambiguous.".to_owned(),
             "- When the task is complete, reply with a concise plain-text summary.".to_owned(),
         ]);
+        // What this chat can hand off. A bot is a sub-agent preset with its own method and
+        // tools, so the work runs in a worker with a short prompt of its own instead of in
+        // this conversation.
+        let bots = super::bots::catalogue(|name| agent.offers_tool(name));
+        if !bots.is_empty() {
+            stable.push(String::new());
+            stable.push("Bots you can hand work to, naming one as spawn_subagent's `bot`:"
+                .to_owned());
+            stable.push(bots);
+            stable.push(
+                "- Delegate when the task needs several rounds of tool calls, or will read far \
+more than the answer is worth: a review, a test pass, an audit of the host, a hunt for the \
+cause of a bug. A single read, diff or check is quicker done here, because a delegated task \
+costs one request to start it and one to collect it."
+                    .to_owned(),
+            );
+            stable.push(
+                "- Write the task so the worker can do it alone: the paths, what to look at, and \
+what the report must contain."
+                    .to_owned(),
+            );
+        }
         let global = setting_text(settings, SETTING_GLOBAL_PROMPT);
         let host_text = setting_text(settings, SETTING_HOST_PROMPT);
         if !global.is_empty() || !host_text.is_empty() {
@@ -1337,6 +1367,89 @@ the commands. Callable now:",
             current.push(String::new());
             current.push(COMPACTED_HEADING.to_owned());
             current.push(agent.compacted.join("\n\n"));
+        }
+        Prompt {
+            stable: stable.join("\n"),
+            current: current.join("\n"),
+        }
+    }
+
+    /// The system prompt of a delegated worker: the bot it runs as, and only what its one
+    /// task needs.
+    ///
+    /// A worker does not carry the standing prompt — the script API and its catalogue, the
+    /// guidance for choosing between tools, the map unless its kind of work finds files in
+    /// it. Every one of those is paid again on each of its rounds, and none of them helps a
+    /// task that was already spelled out.
+    fn worker_prompt(
+        agent: &Agent,
+        settings: &serde_json::Map<String, Value>,
+        host: &str,
+        environment: &str,
+    ) -> Prompt {
+        let bot = agent.bot.and_then(super::bots::find);
+        let mut stable = vec![
+            format!("You are a sub-agent working on the WaSSH session \"{host}\"."),
+            "Another agent delegated one task to you. Work it through to an answer, then reply \
+with a concise summary of what you found or did and stop. You cannot ask the main \
+conversation to do the work for you, and you cannot start sub-agents."
+                .to_owned(),
+        ];
+        if let Some(bot) = bot {
+            stable.push(String::new());
+            stable.push(super::bots::prompt_section(bot));
+        }
+        stable.push(String::new());
+        stable.push(
+            "Every tool you hold is offered to you directly: call it. For file work use the \
+file and search tools rather than cat, grep, ls or sed."
+                .to_owned(),
+        );
+        stable.extend([
+            "- After each call you see its actual result. Never invent output.".to_owned(),
+            "- Ask before doing anything destructive or ambiguous.".to_owned(),
+            "- Reply with the report the task asks for, not with your process.".to_owned(),
+        ]);
+        let global = setting_text(settings, SETTING_GLOBAL_PROMPT);
+        let host_text = setting_text(settings, SETTING_HOST_PROMPT);
+        if !global.is_empty() || !host_text.is_empty() {
+            stable.push(String::new());
+            stable.push("Additional prompt instructions and context:".to_owned());
+            stable.push(String::new());
+            if !global.is_empty() {
+                stable.push(format!("[Global prompt]\n{global}"));
+            }
+            if !host_text.is_empty() {
+                stable.push(format!("[Host prompt]\n{host_text}"));
+            }
+        }
+
+        let mut current = vec![
+            format!("Environment: {environment}."),
+            format!("Current working directory: {}", agent.cwd),
+        ];
+        if agent.plan {
+            current.push(
+                "This task is in Plan mode: every tool offered here only reads. Investigate as \
+far as the task needs, then answer with what you would change, where, and why."
+                    .to_owned(),
+            );
+        }
+        let loaded: Vec<&str> = agent.loaded.names().collect();
+        current.push(if loaded.is_empty() {
+            "No tool is loaded beyond the root's own.".to_owned()
+        } else {
+            format!("The tools you hold: {}.", loaded.join(", "))
+        });
+        if bot.is_some_and(|bot| bot.map) && !agent.map.is_empty() {
+            current.push(String::new());
+            current.push(MAP_HEADING.to_owned());
+            current.push(agent.map.overview());
+        }
+        if bot.is_some_and(|bot| bot.host_facts) && !agent.system.is_empty() {
+            current.push(String::new());
+            current.push(SYSTEM_HEADING.to_owned());
+            current.push(agent.system.summary());
         }
         Prompt {
             stable: stable.join("\n"),
@@ -1670,7 +1783,7 @@ the commands. Callable now:",
         };
         let index = self
             .agent
-            .begin_subagent(&spawn.title, &spawn.prompt, &spawn.tools);
+            .begin_delegated(&spawn.title, &spawn.prompt, &spawn.tools, spawn.bot);
         match self.request_for(Some(index), settings, host, environment) {
             Some(request) => self
                 .agent
@@ -3603,9 +3716,12 @@ fn subagent_row(ui: &mut Ui, palette: &Palette, sub: &Subagent) -> egui::Rect {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("\u{21b3} {}", sub.title))
-                        .size(CHAT_TITLE_TEXT_SIZE)
-                        .color(to_color32(palette.text)),
+                    egui::RichText::new(match sub.bot_name() {
+                        Some(bot) => format!("\u{21b3} {} \u{00b7} {bot}", sub.title),
+                        None => format!("\u{21b3} {}", sub.title),
+                    })
+                    .size(CHAT_TITLE_TEXT_SIZE)
+                    .color(to_color32(palette.text)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(badge).size(10.0).color(to_color32(colour)));
@@ -6156,7 +6272,15 @@ impl Plugin for AiAgent {
                     ChatView::Subagent(index) => {
                         back = back_button(ui, palette);
                         let (title, state) = match self.agent.subagents.get(index) {
-                            Some(sub) => (sub.title.clone(), sub.state()),
+                            Some(sub) => (
+                                match sub.bot_name() {
+                                    Some(bot) => {
+                                        format!("\u{21b3} {} \u{00b7} {bot}", sub.title)
+                                    }
+                                    None => format!("\u{21b3} {}", sub.title),
+                                },
+                                sub.state(),
+                            ),
                             None => (String::new(), SubagentState::Done),
                         };
                         ui.add(
@@ -10034,6 +10158,85 @@ mod tests {
         assert!(
             prompt.contains(&format!("Loaded tools: {}", super::super::protocol::TOOL_REMOTE_READ)),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn the_chat_is_told_which_bots_it_can_hand_work_to() {
+        let plugin = AiAgent::default();
+        let prompt =
+            AiAgent::prompt_text(&plugin.agent, &serde_json::Map::new(), "dev", "a test shell");
+        assert!(prompt.contains("Bots you can hand work to"), "{prompt}");
+        for bot in super::super::bots::BOTS {
+            assert!(prompt.contains(bot.id), "{} is not offered", bot.id);
+            assert!(prompt.contains(bot.tagline), "{} is not described", bot.id);
+        }
+        // The cost of delegating is said out loud, so a one-call task stays here.
+        assert!(prompt.contains("A single read, diff or check"), "{prompt}");
+        assert!(prompt.contains("spawn_subagent"), "{prompt}");
+    }
+
+    #[test]
+    fn a_worker_prompt_is_a_fraction_of_the_standing_one() {
+        let mut agent = Agent::new();
+        let settings = serde_json::Map::new();
+        let standing = AiAgent::prompt_text(&agent, &settings, "dev", "a test shell");
+        agent.subagent = true;
+        agent.bot = Some("code-review");
+        let worker = AiAgent::worker_prompt(&agent, &settings, "dev", "a test shell").text();
+        assert!(
+            worker.len() * 2 < standing.len(),
+            "the worker prompt is {} characters against the standing prompt's {}: it carries \
+             the conversation's instructions",
+            worker.len(),
+            standing.len()
+        );
+    }
+
+    #[test]
+    fn a_worker_is_told_its_bot_and_not_the_standing_prompt() {
+        let mut agent = Agent::new();
+        agent.subagent = true;
+        agent.bot = Some("code-review");
+        agent.cwd = "/srv/app".to_owned();
+        let prompt = AiAgent::worker_prompt(
+            &agent,
+            &serde_json::Map::new(),
+            "dev",
+            "a test shell",
+        )
+        .text();
+        assert!(prompt.contains("Code review"), "{prompt}");
+        assert!(prompt.contains("Review method"), "{prompt}");
+        assert!(prompt.contains("/srv/app"), "the worker does not know where it is");
+        // None of the standing prompt's paid-by-the-round parts travel with a worker.
+        assert!(!prompt.contains("run_script"), "{prompt}");
+        assert!(!prompt.contains("Guidelines:"), "{prompt}");
+        assert!(!prompt.contains("env_search"), "{prompt}");
+        assert!(!prompt.contains("Bots you can hand work to"), "{prompt}");
+    }
+
+    #[test]
+    fn a_worker_takes_the_map_only_when_its_bot_needs_it() {
+        let mut agent = Agent::new();
+        agent.subagent = true;
+        agent.map = super::super::map::EnvMap::parse(
+            "/srv/app",
+            1,
+            "10 5 /srv/app/main.rs\n__wassh_symbols__\n",
+        );
+        let review = {
+            agent.bot = Some("code-review");
+            AiAgent::worker_prompt(&agent, &serde_json::Map::new(), "dev", "a shell").text()
+        };
+        assert!(review.contains(super::MAP_HEADING), "the map is gone");
+        let audit = {
+            agent.bot = Some("security-audit");
+            AiAgent::worker_prompt(&agent, &serde_json::Map::new(), "dev", "a shell").text()
+        };
+        assert!(
+            !audit.contains(super::MAP_HEADING),
+            "an audit carries a map it never opens"
         );
     }
 

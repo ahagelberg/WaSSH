@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Bots for the AI agent: **code review**, **testing**, **server security audit** and
+  **debugging**, each with its own method and tools. The chat hands a task to one with
+  `spawn_subagent`'s `bot`, and the bot runs it in a worker with its own short prompt — the
+  conversation's standing instructions, script catalogue and map stay out of it, and what the
+  worker reads on the host never lands in the chat's history. A worker shows its bot beside its
+  name in the chat list, and a task naming a bot that does not exist is refused with the ones
+  that do. The chat is told to delegate only work that needs several tool rounds, so a single
+  read or diff is still done directly.
+
 ## [2.0.22] - 2026-11-30
 
 ### Added
