@@ -29,6 +29,7 @@ const DEFAULT_ENABLED_PLUGINS: &[&str] = &[
     "connection-logger",
     "docker-manager",
     "mounts",
+    "screen-helper",
 ];
 
 fn decode_unencrypted_secret(encoded: &str) -> Option<String> {

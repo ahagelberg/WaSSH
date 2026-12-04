@@ -607,6 +607,7 @@ pub fn create(id: PluginId) -> Box<dyn Plugin> {
         PluginId::MqttAnalyser => Box::new(crate::mqtt::MqttAnalyser::default()),
         PluginId::Scratchpad => Box::new(Scratchpad::default()),
         PluginId::Mounts => Box::new(crate::mounts::MountsPane::default()),
+        PluginId::ScreenHelper => Box::new(crate::screen::ScreenHelper::default()),
         PluginId::AiAgent => Box::new(crate::ai_agent::AiAgent::default()),
     }
 }

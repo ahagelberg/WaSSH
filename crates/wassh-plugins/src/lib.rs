@@ -1,6 +1,6 @@
 //! Built-in plugins.
 //!
-//! The nine plugins compile into the binary behind a Rust trait; there is no dynamic
+//! The ten plugins compile into the binary behind a Rust trait; there is no dynamic
 //! loading. Manifests carry the ids, names and toolbar labels used by settings and stored
 //! plugin data.
 
@@ -16,6 +16,7 @@ pub mod monitor;
 pub mod mounts;
 pub mod mqtt;
 pub mod plugin;
+pub mod screen;
 pub mod settings;
 pub mod time;
 
@@ -27,6 +28,7 @@ pub use macro_pad::MacroPad;
 pub use monitor::{MonitorAccess, ServerMonitor, Snapshot};
 pub use mounts::MountsPane;
 pub use mqtt::MqttAnalyser;
+pub use screen::ScreenHelper;
 pub use command::TcpAccess;
 pub use plugin::{
     DriverState, HeaderButton, MountState, MountedDrive, Plugin, PluginContext, RemoteHost,
@@ -50,10 +52,11 @@ pub enum PluginId {
     ConnectionLogger,
     Scratchpad,
     Mounts,
+    ScreenHelper,
 }
 
 impl PluginId {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::AiAgent,
         Self::Sftp,
         Self::ServerMonitor,
@@ -63,12 +66,13 @@ impl PluginId {
         Self::ConnectionLogger,
         Self::Scratchpad,
         Self::Mounts,
+        Self::ScreenHelper,
     ];
 
     /// The order the original app registers its plugins in
     /// (`BUILTIN_PLUGIN_DEFINITIONS`), which is the order of the plugin list in
     /// Options, the plugin sections, the toolbar and the Plugins menu.
-    pub const UI_ORDER: [Self; 9] = [
+    pub const UI_ORDER: [Self; 10] = [
         Self::ServerMonitor,
         Self::Scratchpad,
         Self::MacroPad,
@@ -78,6 +82,7 @@ impl PluginId {
         Self::ConnectionLogger,
         Self::DockerManager,
         Self::Mounts,
+        Self::ScreenHelper,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -91,6 +96,7 @@ impl PluginId {
             Self::ConnectionLogger => "connection-logger",
             Self::Scratchpad => "scratchpad",
             Self::Mounts => "mounts",
+            Self::ScreenHelper => "screen-helper",
         }
     }
 
@@ -121,6 +127,7 @@ impl PluginId {
             Self::ConnectionLogger => "connectionlogger",
             Self::Scratchpad => "scratchpad",
             Self::Mounts => "mounts",
+            Self::ScreenHelper => "screenhelper",
         }
     }
 
@@ -150,6 +157,10 @@ impl PluginId {
                 "Mount a folder from a saved host as a drive letter or a directory, through \
                  WaSSH's own SSH connection."
             }
+            Self::ScreenHelper => {
+                "List the GNU Screen sessions on the host, attach to one in the terminal, and \
+                 detach, rename or end it."
+            }
         }
     }
 
@@ -164,6 +175,7 @@ impl PluginId {
             Self::ConnectionLogger => ("Connection logger", "Conn Log", "Connection Log"),
             Self::Scratchpad => ("Scratchpad", "Scratch", "Scratchpad"),
             Self::Mounts => ("Mounts", "Mounts", "Mounts"),
+            Self::ScreenHelper => ("Screen helper", "Screens", "Screens"),
         };
         PluginManifest {
             id: self,
@@ -240,15 +252,15 @@ mod tests {
     #[test]
     fn every_plugin_has_a_unique_id_and_name() {
         let manifests: Vec<_> = PluginId::ALL.into_iter().map(PluginId::manifest).collect();
-        assert_eq!(manifests.len(), 9);
+        assert_eq!(manifests.len(), 10);
         let mut ids: Vec<_> = manifests.iter().map(|m| m.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 9);
+        assert_eq!(ids.len(), 10);
         let mut names: Vec<_> = manifests.iter().map(|m| m.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
     }
 
     /// A plugin shipped since the settings were written is switched on once; one the user
@@ -274,6 +286,7 @@ mod tests {
         assert_eq!(PluginId::MqttAnalyser.as_str(), "mqtt-analyser");
         assert_eq!(PluginId::ConnectionLogger.as_str(), "connection-logger");
         assert_eq!(PluginId::Mounts.as_str(), "mounts");
+        assert_eq!(PluginId::ScreenHelper.as_str(), "screen-helper");
     }
 
     #[test]
@@ -295,5 +308,76 @@ mod tests {
         let labels: Vec<_> = toolbar_plugins().map(|m| m.toolbar_label).collect();
         assert!(labels.contains(&"Conn Log"));
         assert!(labels.contains(&"Scratch"));
+    }
+
+    /// Every plugin drawn in the same frame keeps to its own widget ids.
+    ///
+    /// egui paints a 🔥 marker next to a widget whose id another widget already used, so a
+    /// frame without one is the assertion.
+    #[test]
+    fn every_plugin_draws_without_reusing_a_widget_id() {
+        const COLUMNS: usize = 5;
+        const PANE_SIZE: egui::Vec2 = egui::Vec2::new(300.0, 420.0);
+        const FRAMES: usize = 3;
+
+        let palette = wassh_core::Palette::dark();
+        let secrets = std::collections::BTreeMap::new();
+        let mut plugins: Vec<Box<dyn Plugin>> = PluginId::ALL.into_iter().map(plugin::create).collect();
+        let mut settings: Vec<serde_json::Map<String, serde_json::Value>> =
+            PluginId::ALL.into_iter().map(|_| serde_json::Map::new()).collect();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(PANE_SIZE.x * COLUMNS as f32, PANE_SIZE.y * 2.0),
+            )),
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        for _ in 0..FRAMES {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                for (index, plugin) in plugins.iter_mut().enumerate() {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            (index % COLUMNS) as f32 * PANE_SIZE.x,
+                            (index / COLUMNS) as f32 * PANE_SIZE.y,
+                        ),
+                        PANE_SIZE,
+                    );
+                    let mut pane = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("wassh-test-pane", PluginId::ALL[index].as_str()))
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    let mut context = PluginContext {
+                        palette,
+                        host_label: "dev".to_owned(),
+                        environment: "a test shell".to_owned(),
+                        status: wassh_core::SessionStatus::Connected,
+                        settings: &mut settings[index],
+                        scope: "host-1".to_owned(),
+                        session: None,
+                        events: &[],
+                        pending_input: Vec::new(),
+                        repaint_after: None,
+                        secrets: &secrets,
+                        secret_writes: Vec::new(),
+                        remote: None,
+                        mounts: None,
+                    };
+                    plugin.show(&mut pane, &mut context);
+                }
+            });
+            for clipped in std::mem::take(&mut output.shapes) {
+                if let egui::Shape::Text(text) = clipped.shape
+                    && text.galley.text().contains('\u{1F525}')
+                {
+                    warnings.push(text.galley.text().to_owned());
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(warnings.is_empty(), "plugins reused widget ids: {warnings:?}");
     }
 }

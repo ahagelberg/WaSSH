@@ -957,8 +957,12 @@ pub fn app_schema(id: PluginId) -> &'static [SettingsField] {
         PluginId::DockerManager => DOCKER_APP,
         PluginId::MacroPad => MACRO_PAD_APP,
         PluginId::MqttAnalyser => MQTT_APP,
-        // Files and Scratchpad are configured in their own panel.
-        PluginId::Sftp | PluginId::ServerMonitor | PluginId::Scratchpad | PluginId::Mounts => &[],
+        // Files, Scratchpad and Screens keep their few choices in the pane itself.
+        PluginId::Sftp
+        | PluginId::ServerMonitor
+        | PluginId::Scratchpad
+        | PluginId::Mounts
+        | PluginId::ScreenHelper => &[],
     }
 }
 
@@ -971,7 +975,7 @@ pub fn host_schema(id: PluginId) -> &'static [SettingsField] {
         PluginId::ServerMonitor => SERVER_MONITOR_HOST,
         PluginId::AiAgent => AI_AGENT_HOST,
         PluginId::Mounts => MOUNTS_HOST,
-        PluginId::Sftp | PluginId::MacroPad | PluginId::Scratchpad => &[],
+        PluginId::Sftp | PluginId::MacroPad | PluginId::Scratchpad | PluginId::ScreenHelper => &[],
     }
 }
 
@@ -987,6 +991,7 @@ pub fn app_heading(id: PluginId) -> &'static str {
         PluginId::Sftp => "Files",
         PluginId::Scratchpad => "Scratchpad",
         PluginId::Mounts => "Mounts",
+        PluginId::ScreenHelper => "Screen helper",
     }
 }
 
@@ -1002,6 +1007,7 @@ pub fn host_heading(id: PluginId) -> &'static str {
         PluginId::MacroPad => "Macro pad",
         PluginId::Scratchpad => "Scratchpad",
         PluginId::Mounts => "Mounts",
+        PluginId::ScreenHelper => "Screen helper",
     }
 }
 
@@ -1311,7 +1317,8 @@ mod tests {
                 "ai-agent",
                 "connection-logger",
                 "docker-manager",
-                "mounts"
+                "mounts",
+                "screen-helper"
             ]
         );
         // Same set as ALL, only reordered.
