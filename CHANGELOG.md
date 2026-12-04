@@ -13,6 +13,8 @@
   card is washed with the accent. Click a card to take the session over in the tab's terminal; the
   panel can also start a new named session in either tool, give one another name, or end it, from
   its card or right-click menu.
+- The MQTT analyser's **Publish** controls can be collapsed independently of saved messages, so
+  the topic tree and message details can use more of the panel.
 - Bots for the AI agent: **code review**, **testing**, **server security audit** and
   **debugging**, each with its own method and tools. The chat hands a task to one with
   `spawn_subagent`'s `bot`, and the bot runs it in a worker with its own short prompt — the

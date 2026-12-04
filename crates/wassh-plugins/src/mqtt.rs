@@ -35,6 +35,8 @@ pub const PASSWORD_SETTING: &str = "password";
 pub const SAVED_KEY: &str = "messages";
 /// Plugin data: whether the saved-messages section is collapsed.
 pub const COLLAPSED_KEY: &str = "messagesCollapsed";
+/// Plugin data: whether the publish controls section is collapsed.
+pub const PUBLISH_COLLAPSED_KEY: &str = "publishCollapsed";
 
 /// Default broker address, as in the reference.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -749,6 +751,8 @@ pub struct MqttAnalyser {
     publish_payload: String,
     /// How the payload is encoded.
     publish_mode: PublishMode,
+    /// Whether the publish controls are collapsed.
+    publish_collapsed: bool,
     /// Publish QoS.
     publish_qos: u64,
     /// Publish retain flag.
@@ -775,7 +779,7 @@ pub struct MqttAnalyser {
     lines: Vec<TreeLine>,
     /// Whether [`Self::lines`] is stale.
     tree_dirty: bool,
-    /// Whether the saved messages or their section state changed.
+    /// Whether saved messages or a collapsed section changed.
     data_dirty: bool,
     /// Topics that blinked when a message arrived: path to when it started.
     blink: BTreeMap<String, u64>,
@@ -1264,6 +1268,10 @@ impl MqttAnalyser {
             .get(COLLAPSED_KEY)
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        self.publish_collapsed = settings
+            .get(PUBLISH_COLLAPSED_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     }
 }
 
@@ -1667,7 +1675,7 @@ impl MqttAnalyser {
         }
     }
 
-    /// `.mqtt-publish`: the composer and the saved messages, along the bottom.
+    /// `.mqtt-publish`: the collapsible composer and saved messages, along the bottom.
     fn draw_publish(&mut self, ui: &mut Ui, palette: &Palette, width: f32, height: f32) {
         // `.mqtt-publish { border-top: 1px; padding: 0 8px 8px; overflow: auto }`
         let top = ui.cursor().min.y;
@@ -1691,83 +1699,114 @@ impl MqttAnalyser {
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        pane_label(ui, palette, "Publish");
+                        let (head, response) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), PANE_LABEL_HEIGHT),
+                            Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if response.clicked() {
+                            self.publish_collapsed = !self.publish_collapsed;
+                            self.data_dirty = true;
+                        }
+                        ui.painter().text(
+                            egui::pos2(head.right() - PANE_GAP, head.center().y),
+                            Align2::CENTER_CENTER,
+                            if self.publish_collapsed { "▸" } else { "▾" },
+                            FontId::proportional(10.0),
+                            to_color32(palette.text_muted),
+                        );
+                        let title = text_galley(ui, "PUBLISH", 10.0, palette.text_muted, 0.6);
+                        ui.painter().galley(
+                            egui::pos2(head.left() + PANE_GAP, head.top() + 6.0),
+                            title,
+                            to_color32(palette.text_muted),
+                        );
 
-                        field_caption(ui, palette, "Topic");
-                        ui.add_space(2.0);
-                        text_input(ui, palette, &mut self.publish_topic, "topic/path");
-                        ui.add_space(6.0);
-
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for mode in [PublishMode::Text, PublishMode::Json, PublishMode::RawFile] {
-                                if mode_chip(ui, palette, mode, self.publish_mode == mode) {
-                                    self.publish_mode = mode;
-                                }
-                            }
-                        });
-                        ui.add_space(6.0);
-
-                        if self.publish_mode == PublishMode::RawFile {
-                            field_caption(ui, palette, "File");
+                        if !self.publish_collapsed {
+                            field_caption(ui, palette, "Topic");
                             ui.add_space(2.0);
+                            text_input(ui, palette, &mut self.publish_topic, "topic/path");
+                            ui.add_space(6.0);
+
                             ui.horizontal(|ui| {
-                                let choosing = self.picking.is_some();
-                                if Button::new(if choosing { "Choosing…" } else { "Choose file…" })
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for mode in
+                                    [PublishMode::Text, PublishMode::Json, PublishMode::RawFile]
+                                {
+                                    if mode_chip(ui, palette, mode, self.publish_mode == mode) {
+                                        self.publish_mode = mode;
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            if self.publish_mode == PublishMode::RawFile {
+                                field_caption(ui, palette, "File");
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let choosing = self.picking.is_some();
+                                    if Button::new(if choosing {
+                                        "Choosing…"
+                                    } else {
+                                        "Choose file…"
+                                    })
                                     .compact()
                                     .enabled(!choosing)
                                     .show(ui, palette)
                                     .clicked()
-                                {
-                                    self.start_pick();
+                                    {
+                                        self.start_pick();
+                                    }
+                                    if let Some(name) = &self.file_name {
+                                        ui.label(
+                                            egui::RichText::new(name.as_str())
+                                                .size(11.0)
+                                                .color(to_color32(palette.text)),
+                                        );
+                                    }
+                                });
+                            } else {
+                                field_caption(ui, palette, "Payload");
+                                ui.add_space(2.0);
+                                text_area(ui, palette, &mut self.publish_payload, 4, "payload");
+                            }
+                            ui.add_space(6.0);
+
+                            // `.mqtt-publish-options`
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = PANE_GAP;
+                                ui.label(muted_label("QoS".to_owned(), 11.0, palette));
+                                if let Some(qos) = select(
+                                    ui,
+                                    "mqtt-qos",
+                                    &self.publish_qos,
+                                    &[(0u64, "0"), (1u64, "1")],
+                                ) {
+                                    self.publish_qos = qos;
                                 }
-                                if let Some(name) = &self.file_name {
-                                    ui.label(
-                                        egui::RichText::new(name.as_str())
-                                            .size(11.0)
-                                            .color(to_color32(palette.text)),
-                                    );
+                                checkbox(ui, palette, &mut self.publish_retain, "Retain");
+                                let ready = self.session.is_some();
+                                if Button::new("Publish")
+                                    .compact()
+                                    .enabled(ready)
+                                    .show(ui, palette)
+                                    .clicked()
+                                {
+                                    self.publish_composed();
                                 }
                             });
-                        } else {
-                            field_caption(ui, palette, "Payload");
-                            ui.add_space(2.0);
-                            text_area(ui, palette, &mut self.publish_payload, 4, "payload");
-                        }
-                        ui.add_space(6.0);
-
-                        // `.mqtt-publish-options`
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = PANE_GAP;
-                            ui.label(muted_label("QoS".to_owned(), 11.0, palette));
-                            if let Some(qos) = select(
-                                ui,
-                                "mqtt-qos",
-                                &self.publish_qos,
-                                &[(0u64, "0"), (1u64, "1")],
-                            ) {
-                                self.publish_qos = qos;
+                            if let Some(error) = &self.publish_error {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(error.as_str())
+                                        .size(11.0)
+                                        .color(to_color32(palette.danger)),
+                                );
                             }
-                            checkbox(ui, palette, &mut self.publish_retain, "Retain");
-                            let ready = self.session.is_some();
-                            if Button::new("Publish")
-                                .compact()
-                                .enabled(ready)
-                                .show(ui, palette)
-                                .clicked()
-                            {
-                                self.publish_composed();
-                            }
-                        });
-                        if let Some(error) = &self.publish_error {
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(error.as_str())
-                                    .size(11.0)
-                                    .color(to_color32(palette.danger)),
-                            );
+                            ui.add_space(6.0);
                         }
-                        ui.add_space(6.0);
                         self.draw_saved(ui, palette, width);
                     });
             });
@@ -1899,8 +1938,8 @@ impl MqttAnalyser {
 
     /// Keep the parts the reference stores in plugin data.
     ///
-    /// Only the saved messages and the section's collapsed state: the reference
-    /// keeps the tree's own selection and expansion in memory.
+    /// Saved messages and section state: the reference keeps the tree's own selection and
+    /// expansion in memory.
     fn persist(&mut self, context: &mut PluginContext<'_>) {
         if !self.data_dirty {
             return;
@@ -1908,21 +1947,25 @@ impl MqttAnalyser {
         self.data_dirty = false;
         context.set_value(SAVED_KEY, saved_to_json(&self.saved));
         context.set_value(COLLAPSED_KEY, Value::Bool(self.collapsed));
+        context.set_value(PUBLISH_COLLAPSED_KEY, Value::Bool(self.publish_collapsed));
     }
 
     /// Height the publish block asks for, capped like `.mqtt-publish
     /// { max-height: 45% }`.
     fn publish_height(&self, width: f32, available: f32) -> f32 {
         let mut height = PANE_LABEL_HEIGHT;
-        height += FIELD_LABEL_HEIGHT + 2.0 + INPUT_HEIGHT + 6.0;
-        height += BUTTON_ROW_HEIGHT + 6.0;
-        height += match self.publish_mode {
-            PublishMode::RawFile => FIELD_LABEL_HEIGHT + 2.0 + INPUT_HEIGHT + 6.0,
-            _ => FIELD_LABEL_HEIGHT + 2.0 + TEXT_AREA_HEIGHT + 6.0,
-        };
-        height += BUTTON_ROW_HEIGHT;
-        if self.publish_error.is_some() {
-            height += 4.0 + 15.0;
+        if !self.publish_collapsed {
+            height += FIELD_LABEL_HEIGHT + 2.0 + INPUT_HEIGHT + 6.0;
+            height += BUTTON_ROW_HEIGHT + 6.0;
+            height += match self.publish_mode {
+                PublishMode::RawFile => FIELD_LABEL_HEIGHT + 2.0 + INPUT_HEIGHT + 6.0,
+                _ => FIELD_LABEL_HEIGHT + 2.0 + TEXT_AREA_HEIGHT + 6.0,
+            };
+            height += BUTTON_ROW_HEIGHT;
+            if self.publish_error.is_some() {
+                height += 4.0 + 15.0;
+            }
+            height += 6.0;
         }
         height += 6.0 + 6.0 + SAVED_HEAD_HEIGHT;
         if !self.collapsed {
@@ -3539,6 +3582,108 @@ mod tests {
             splitter.bottom() < at("PUBLISH").top(),
             "the splitter stops where the band begins"
         );
+    }
+
+    #[test]
+    fn the_publish_controls_collapse_without_hiding_saved_messages() {
+        let mut plugin = MqttAnalyser::default();
+        let mut settings = serde_json::Map::new();
+        let mut access = FakeBroker::default();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(900.0, 700.0));
+        let (texts, _) = frame_shapes(
+            &ctx,
+            &mut plugin,
+            &mut access,
+            &mut settings,
+            SessionStatus::Disconnected,
+            screen,
+            Vec::new(),
+        );
+        let publish = texts
+            .iter()
+            .find(|(text, _)| text == "PUBLISH")
+            .expect("the publish heading is drawn");
+        let at = publish.1.center();
+        let click = vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let (texts, _) = frame_shapes(
+            &ctx,
+            &mut plugin,
+            &mut access,
+            &mut settings,
+            SessionStatus::Disconnected,
+            screen,
+            click,
+        );
+        assert!(plugin.publish_collapsed);
+        assert_eq!(
+            settings.get(PUBLISH_COLLAPSED_KEY),
+            Some(&Value::Bool(true))
+        );
+        assert!(texts.iter().any(|(text, _)| text == "PUBLISH"));
+        assert!(texts.iter().any(|(text, _)| text == "SAVED"));
+        assert!(!texts.iter().any(|(text, _)| text == "Topic"));
+        assert!(!texts.iter().any(|(text, _)| text == "Payload"));
+
+        let publish = texts
+            .iter()
+            .find(|(text, _)| text == "PUBLISH")
+            .expect("the collapsed heading remains available");
+        let at = publish.1.center();
+        let click = vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        frame_shapes(
+            &ctx,
+            &mut plugin,
+            &mut access,
+            &mut settings,
+            SessionStatus::Disconnected,
+            screen,
+            click,
+        );
+        let (texts, _) = frame_shapes(
+            &ctx,
+            &mut plugin,
+            &mut access,
+            &mut settings,
+            SessionStatus::Disconnected,
+            screen,
+            Vec::new(),
+        );
+        assert!(!plugin.publish_collapsed);
+        assert_eq!(
+            settings.get(PUBLISH_COLLAPSED_KEY),
+            Some(&Value::Bool(false))
+        );
+        assert!(texts.iter().any(|(text, _)| text == "Topic"));
+        assert!(texts.iter().any(|(text, _)| text == "Payload"));
     }
 
     #[test]
