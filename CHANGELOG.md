@@ -26,6 +26,13 @@
 
 ### Fixed
 
+- A sudo password card left up while the user was elsewhere works when they come back. The
+  card's field took the keyboard only on the frame it first appeared and was never pulled back
+  afterwards, so after the window lost and regained focus — or after a refused password brought
+  the card back — typing went nowhere and the card sent an empty password, which `sudo` refused,
+  and the card returned for ever. The card now takes the keyboard again when the window comes
+  back, when it comes back after a refusal, and when the pane answers it; the host-password card
+  is fixed the same way.
 - Automatic compaction stops trying once a fold has failed. A chat the model would not
   summarise — a refused request, an empty answer — had the fold asked for again on every frame,
   each failure repeating the same error. The chat now says once, in the transcript, that the

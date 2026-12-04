@@ -830,6 +830,9 @@ pub struct AiAgent {
     /// The sudo command whose card took the keyboard, so a field that lost focus is not
     /// pulled back to it.
     sudo_focused: Option<String>,
+    /// Whether the window had the keyboard last frame, so losing it and getting it back can
+    /// hand a prompt card its field again.
+    window_focused: bool,
     /// Password typed for the host whose connection is being opened.
     host_password: String,
     /// The host whose password card took the keyboard.
@@ -962,6 +965,7 @@ impl Default for AiAgent {
             renaming: None,
             sudo: String::new(),
             sudo_focused: None,
+            window_focused: false,
             host_password: String::new(),
             host_focused: None,
             loaded: false,
@@ -5728,6 +5732,22 @@ script normally stops after {} seconds of JavaScript.",
     /// The host calls this for a pane whose tab is not on screen too, so every tab's chat
     /// keeps working at once instead of only the one being looked at. `show` calls it
     /// before it paints.
+    /// Note whether the window has the keyboard, and give a prompt card its field back when
+    /// it comes back.
+    ///
+    /// A card takes the keyboard once when it appears, and a field the user moved away from
+    /// is not pulled back. Losing the window's focus is not the user moving away: without
+    /// this, a card left up while the user was elsewhere came back deaf — typing went
+    /// nowhere and the button sent an empty password, which `sudo` refused, so the card
+    /// returned for ever.
+    fn note_window_focus(&mut self, focused: bool) {
+        if focused && !self.window_focused {
+            self.sudo_focused = None;
+            self.host_focused = None;
+        }
+        self.window_focused = focused;
+    }
+
     fn tick(&mut self, context: &mut PluginContext<'_>) {
         // Taken out so the borrow of one field does not block the rest.
         let mut session = context.session.take();
@@ -6398,6 +6418,7 @@ impl Plugin for AiAgent {
 
     fn show(&mut self, ui: &mut Ui, context: &mut PluginContext<'_>) {
         self.tick(context);
+        self.note_window_focus(ui.ctx().input(|input| input.focused));
         let palette = &context.palette;
         let muted = to_color32(palette.text_muted);
         // Taken out so the borrow of one field does not block the rest.
@@ -7020,12 +7041,18 @@ impl Plugin for AiAgent {
         }
         if let Some(password) = prompts.host_password {
             self.host_password.clear();
+            // A refused password brings the card back with the reason, and it takes the
+            // keyboard again.
+            self.host_focused = None;
             self.prompt_agent(prompt_target)
                 .supply_host_password(&password);
         }
         match prompts.sudo {
             Some(SudoAnswer::Run) => {
                 let password = std::mem::take(&mut self.sudo);
+                // The card is done with: a refused password brings it back, and that card
+                // takes the keyboard again instead of waiting for a click.
+                self.sudo_focused = None;
                 self.prompt_agent(prompt_target)
                     .submit_sudo(&password, &mut session);
             }
@@ -12151,6 +12178,120 @@ mod tests {
         );
         assert!(texts.contains(&"Continue"), "no way to go on: {texts:?}");
         assert!(texts.contains(&"Cancel"), "no way out: {texts:?}");
+    }
+
+    #[test]
+    fn a_refused_sudo_password_comes_back_with_its_keyboard() {
+        let mut plugin = AiAgent::default();
+        let call = super::super::protocol::ApiToolCall {
+            id: "c1".to_owned(),
+            name: super::super::protocol::TOOL_RUN_SUDO.to_owned(),
+            arguments: r#"{"command":"apt-get update"}"#.to_owned(),
+        };
+        plugin.agent.phase = Some(Phase::Sudo {
+            call: call.clone(),
+            command: "apt-get update".to_owned(),
+            reason: None,
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        // The user answers the first card; here the session is a stand-in, so the call is
+        // answered rather than run, but the pane's bookkeeping is the same as on a host.
+        plugin.sudo = "wrong".to_owned();
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(plugin.agent.sudo_prompt().is_none(), "the card was not answered");
+
+        // `sudo` refused it and the card is back with the reason. It has to take the
+        // keyboard again: a field that never gets it takes typing nowhere, the button sends
+        // an empty password, and the card returns for ever.
+        plugin.agent.phase = Some(Phase::Sudo {
+            call,
+            command: "apt-get update".to_owned(),
+            reason: Some(super::super::agent::SUDO_RETRY.to_owned()),
+        });
+        for _ in 0..3 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Text("hunter2".to_owned())],
+        );
+        assert_eq!(plugin.sudo, "hunter2", "typing did not reach the retry card");
+    }
+
+    #[test]
+    fn answering_the_card_lets_the_next_one_take_the_keyboard() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.phase = Some(Phase::Sudo {
+            call: super::super::protocol::ApiToolCall {
+                id: "c1".to_owned(),
+                name: super::super::protocol::TOOL_RUN_SUDO.to_owned(),
+                arguments: r#"{"command":"apt-get update"}"#.to_owned(),
+            },
+            command: "apt-get update".to_owned(),
+            reason: None,
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        assert_eq!(plugin.sudo_focused.as_deref(), Some("apt-get update"));
+        plugin.sudo = "hunter2".to_owned();
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(
+            plugin.sudo_focused.is_none(),
+            "the card kept the keyboard against the one that follows it"
+        );
+    }
+
+    #[test]
+    fn the_window_coming_back_hands_the_card_its_keyboard_again() {
+        let mut plugin = AiAgent::default();
+        plugin.sudo_focused = Some("apt-get update".to_owned());
+        plugin.host_focused = Some("db-1".to_owned());
+        plugin.window_focused = true;
+        // A window still with the keyboard leaves the card alone: the user may have moved
+        // to another field on purpose.
+        plugin.note_window_focus(true);
+        assert!(plugin.sudo_focused.is_some(), "a live window stole the guard");
+        plugin.note_window_focus(false);
+        assert!(
+            plugin.sudo_focused.is_some(),
+            "leaving the window alone changed nothing"
+        );
+        plugin.note_window_focus(true);
+        assert!(
+            plugin.sudo_focused.is_none() && plugin.host_focused.is_none(),
+            "the card stayed deaf after the window came back"
+        );
     }
 
     #[test]
