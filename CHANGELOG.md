@@ -26,6 +26,11 @@
 
 ### Fixed
 
+- A compaction the model refuses is folded in two steps instead of failing. The part is asked
+  for whole first; when the provider refuses it — the chat is larger than the model really
+  takes, its window is set higher here than it is — the first half is summarised, that summary
+  is carried into the second half, and the two together are the compacted chat. A fold no split
+  can fix still stops after that second attempt and says so once, as before.
 - A sudo password card left up while the user was elsewhere works when they come back. The
   card's field took the keyboard only on the frame it first appeared and was never pulled back
   afterwards, so after the window lost and regained focus — or after a refused password brought
