@@ -23,6 +23,9 @@
 
 - Panes split beside each other no longer make egui report two widgets with the same id: each
   divider now has its own id, including the dividers inside nested splits.
+- **Alt+key** in the terminal sends the Alt chord alone. The platform reports the key and the
+  character it typed, and both used to reach the shell, so programs like Emacs saw a plain
+  letter followed by the Alt combination; the character is now folded into the chord.
 
 ## [2.0.22] - 2026-11-30
 

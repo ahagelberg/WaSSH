@@ -25,8 +25,9 @@ pub enum TerminalInput {
 pub fn collect(ctx: &egui::Context, paste_pending: bool) -> Vec<TerminalInput> {
     ctx.input(|input| {
         let mut out = Vec::new();
-        for event in &input.events {
-            match event {
+        let mut index = 0;
+        while index < input.events.len() {
+            match &input.events[index] {
                 egui::Event::Text(text) => {
                     if !text.is_empty() {
                         out.push(TerminalInput::Text(text.clone()));
@@ -50,15 +51,47 @@ pub fn collect(ctx: &egui::Context, paste_pending: bool) -> Vec<TerminalInput> {
                     modifiers,
                     ..
                 } => {
-                    if let Some(mapped) = map_key(*key, *modifiers) {
+                    // The platform reports Alt+`key` as the key *and* the character it
+                    // typed, so the character is folded into the stroke instead of
+                    // arriving as plain typing: Emacs and friends only see Alt from the
+                    // escape prefix [`wassh_term::encode`] adds.
+                    let typed = (modifiers.alt && !ctrl_modifier(*modifiers))
+                        .then(|| text_char_at(&input.events, index + 1))
+                        .flatten();
+                    let stroke = typed.map(|ch| KeyStroke {
+                        key: Key::Char(ch),
+                        ctrl: false,
+                        alt: true,
+                        shift: modifiers.shift,
+                    });
+                    let stroke = stroke.or_else(|| map_key(*key, *modifiers));
+                    if let Some(mapped) = stroke {
                         out.push(TerminalInput::Key(mapped));
+                    }
+                    if typed.is_some() {
+                        index += 1;
                     }
                 }
                 _ => {}
             }
+            index += 1;
         }
         out
     })
+}
+
+fn ctrl_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command || modifiers.mac_cmd
+}
+
+/// The single character of the text event at `index`, when it is one.
+fn text_char_at(events: &[egui::Event], index: usize) -> Option<char> {
+    let egui::Event::Text(text) = events.get(index)? else {
+        return None;
+    };
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 /// `Ctrl+<ch>` as a key stroke, which [`wassh_term::encode`] turns into a control code.
@@ -233,6 +266,74 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         collected
+    }
+
+    #[test]
+    fn alt_letters_are_one_escape_prefixed_stroke() {
+        // The platform reports Alt+B as the key and the "b" it typed; together they are
+        // one stroke, or the shell sees a bare "b" instead of Emacs' Alt+B.
+        let inputs = inputs_for(
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::ALT,
+                },
+                egui::Event::Text("b".to_owned()),
+            ],
+            false,
+        );
+        assert_eq!(
+            inputs,
+            vec![TerminalInput::Key(KeyStroke {
+                key: Key::Char('b'),
+                ctrl: false,
+                alt: true,
+                shift: false,
+            })]
+        );
+        let TerminalInput::Key(stroke) = inputs[0] else {
+            panic!("not a key stroke");
+        };
+        assert_eq!(
+            wassh_term::encode(&stroke, wassh_term::SnapshotModes::default()),
+            b"\x1bb"
+        );
+    }
+
+    #[test]
+    fn alt_uses_the_character_the_layout_typed() {
+        let inputs = inputs_for(
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+                },
+                egui::Event::Text("B".to_owned()),
+            ],
+            false,
+        );
+        let TerminalInput::Key(stroke) = inputs[0] else {
+            panic!("not a key stroke");
+        };
+        assert_eq!(stroke.key, Key::Char('B'));
+        assert_eq!(
+            wassh_term::encode(&stroke, wassh_term::SnapshotModes::default()),
+            b"\x1bB"
+        );
+    }
+
+    #[test]
+    fn typed_text_without_a_chord_is_still_typed() {
+        assert_eq!(
+            inputs_for(vec![egui::Event::Text("hi".to_owned())], false),
+            vec![TerminalInput::Text("hi".to_owned())]
+        );
     }
 
     #[test]
