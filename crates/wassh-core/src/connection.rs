@@ -275,7 +275,8 @@ impl Tunnel {
     }
 }
 
-/// Terminal multiplexer used for "open in remote session".
+/// Terminal multiplexer: the tool a remote session opens in, and the tool a session the
+/// Screens pane lists runs in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Multiplexer {
@@ -289,6 +290,14 @@ impl Multiplexer {
         match self {
             Self::Tmux => "tmux",
             Self::Screen => "GNU Screen",
+        }
+    }
+
+    /// The tool's command name: what its own output, its commands and a session card use.
+    pub fn command_name(self) -> &'static str {
+        match self {
+            Self::Tmux => "tmux",
+            Self::Screen => "screen",
         }
     }
 }

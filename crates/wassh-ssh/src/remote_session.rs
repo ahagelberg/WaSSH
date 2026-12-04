@@ -41,10 +41,7 @@ pub fn probe_command(kind: Multiplexer) -> &'static str {
 
 /// Name of the multiplexer as shown to users.
 pub fn multiplexer_label(kind: Multiplexer) -> &'static str {
-    match kind {
-        Multiplexer::Tmux => "tmux",
-        Multiplexer::Screen => "screen",
-    }
+    kind.command_name()
 }
 
 /// Quote a value for a POSIX shell (single quotes, `'` escaped as `'\''`).

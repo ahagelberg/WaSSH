@@ -1,22 +1,22 @@
-//! GNU Screen sessions: the Screen helper pane.
+//! Terminal multiplexer sessions: the Screens pane.
 //!
-//! The pane lists the sessions running on the session's host as cards, asks the host to
-//! detach, rename or end one, and types an attach command into the tab's terminal so the
-//! terminal ends up inside the session. Every question and every change goes through
-//! [`CommandAccess`], so nothing here touches the connection directly.
+//! The pane lists the GNU Screen and tmux sessions running on the session's host as cards,
+//! asks the host to detach, rename or end one, and types an attach command into the tab's
+//! terminal so the terminal ends up inside the session. Every question and every change
+//! goes through [`CommandAccess`], so nothing here touches the connection directly.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use egui::{Sense, Ui, UiBuilder};
-use wassh_core::{HeaderHealth, Palette, Platform, RADIUS};
+use wassh_core::{HeaderHealth, Multiplexer, Palette, Platform, RADIUS};
 use wassh_ui::to_color32;
 use wassh_ui::widgets::{
     Button, MenuItem, MenuState, ToastKind, dialog_width, empty_state, footer, modal, small_button,
     small_button_enabled, text_input, truncating_galley,
 };
 
-use crate::command::{CommandAccess, CommandOutput};
+use crate::command::CommandAccess;
 use crate::plugin::{Plugin, PluginContext};
 use crate::{PluginId, PluginManifest};
 
@@ -28,13 +28,37 @@ const ACTION_KEY: &str = "screen.action";
 const REFRESH: Duration = Duration::from_secs(5);
 /// How soon to draw again while a command is in flight.
 const BUSY_POLL: Duration = Duration::from_millis(300);
-/// Line the start times follow the list on.
+/// Marker after which the tools the host has are named.
+const TOOLS_MARKER: &str = "__WASSH_TOOLS__";
+/// Marker after which `screen -ls` prints its sockets.
+const SCREEN_MARKER: &str = "__WASSH_SCREEN__";
+/// Marker after which `ps` prints when each process started.
 const PS_MARKER: &str = "__WASSH_PS__";
-/// What is asked of the host: the sockets, then when each session started.
+/// Marker after which `tmux list-sessions` prints its sessions.
+const TMUX_MARKER: &str = "__WASSH_TMUX__";
+/// Marker after which the host prints its UTC offset.
+const ZONE_MARKER: &str = "__WASSH_ZONE__";
+/// Said when the host has neither tool.
+const NO_MULTIPLEXER: &str =
+    "Neither screen nor tmux is installed on this host; install one to see its sessions here.";
+/// Separator tmux puts between the fields it prints for a session.
 ///
-/// The C locale keeps both dates in a form this pane can parse; it then shows them in
-/// the local, year-first order.
-const LIST_COMMAND: &str = "LC_ALL=C screen -ls; echo __WASSH_PS__; LC_ALL=C ps -eo pid=,lstart=";
+/// A tab cannot appear in a session name, and the format string is built here rather than
+/// by the host, so no locale can change it.
+const TMUX_FIELD: char = '\t';
+/// What is asked of the host: which tools it has, the screen sockets, when each process
+/// started, the tmux sessions, and the host's UTC offset for tmux's creation stamps.
+///
+/// The C locale keeps the dates in a form this pane can parse; it then shows them in the
+/// local, year-first order. A missing tool prints nothing, and its errors are dropped.
+const LIST_COMMAND: &str = "echo __WASSH_TOOLS__; \
+    command -v screen >/dev/null 2>&1 && echo screen; \
+    command -v tmux >/dev/null 2>&1 && echo tmux; \
+    echo __WASSH_SCREEN__; LC_ALL=C screen -ls 2>/dev/null; \
+    echo __WASSH_PS__; LC_ALL=C ps -eo pid=,lstart= 2>/dev/null; \
+    echo __WASSH_TMUX__; LC_ALL=C tmux list-sessions 2>/dev/null \
+        -F '#{session_name}\t#{session_attached}\t#{session_created}\t#{session_windows}'; \
+    echo __WASSH_ZONE__; date +%z";
 /// Width of one session card.
 const CARD_WIDTH: f32 = 216.0;
 /// Height of one session card: a title, a line of facts and a button row.
@@ -47,6 +71,12 @@ const TITLE_SIZE: f32 = 13.0;
 const FACT_SIZE: f32 = 11.0;
 /// Height of the row a card's buttons sit in.
 const BUTTON_ROW_HEIGHT: f32 = 20.0;
+/// Gap kept between a card's title and the tool's name in its corner.
+const TAG_GAP: f32 = 6.0;
+/// How much of the accent an attached card's background carries.
+const ATTACHED_TINT: f32 = 0.16;
+/// How much more of it a hovered attached card carries.
+const ATTACHED_HOVER_TINT: f32 = 0.26;
 /// Width of the rename dialog.
 const RENAME_DIALOG_WIDTH: f32 = 420.0;
 /// Words `screen -ls` uses to describe a session's state.
@@ -59,7 +89,7 @@ const STATE_WORDS: [&str; 6] = [
     "remote",
 ];
 
-/// What `screen -ls` says about a session.
+/// What a multiplexer says about a session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenState {
     /// A client is on it.
@@ -82,31 +112,32 @@ impl ScreenState {
     }
 }
 
-/// One session `screen -ls` listed.
+/// One session a multiplexer listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenSession {
-    /// Process id of the screen server; also how every command addresses it.
-    pub pid: u32,
-    /// The part after the pid: a chosen name, or screen's own `tty.host` suffix.
+    /// The tool that runs it.
+    pub multiplexer: Multiplexer,
+    /// What that tool's commands address it by: screen's `pid.name` socket, or tmux's
+    /// session name.
+    pub target: String,
+    /// The name a card shows.
     pub name: String,
+    /// Screen's server pid, which its card shows; a tmux session has none.
+    pub pid: Option<u32>,
     /// What is on the session.
     pub state: ScreenState,
     /// When it started, in the year-first order the app shows dates in.
     pub started: Option<String>,
+    /// Windows tmux reports; `None` for screen.
+    pub windows: Option<u32>,
 }
 
 impl ScreenSession {
-    /// The identification string `screen -ls` prints and every command accepts.
-    pub fn socket(&self) -> String {
-        format!("{}.{}", self.pid, self.name)
-    }
-
     /// The name a card shows: the chosen name, or the pid when screen named the session.
     pub fn title(&self) -> String {
-        if self.is_named() {
-            self.name.clone()
-        } else {
-            format!("Screen {}", self.pid)
+        match (self.multiplexer, self.pid) {
+            (Multiplexer::Screen, Some(pid)) if !self.is_named() => format!("Screen {pid}"),
+            _ => self.name.clone(),
         }
     }
 
@@ -116,30 +147,63 @@ impl ScreenSession {
     }
 }
 
+/// The parts of the answer to [`LIST_COMMAND`], in the order it prints them.
+struct Listing<'a> {
+    /// The tools the host has, one name per line.
+    tools: &'a str,
+    /// `screen -ls`.
+    screen: &'a str,
+    /// `ps -eo pid=,lstart=`.
+    start_times: &'a str,
+    /// `tmux list-sessions`, one session per line.
+    tmux: &'a str,
+    /// `date +%z`.
+    zone: &'a str,
+}
+
+impl Listing<'_> {
+    /// The tools the host has, in the order this pane offers them.
+    fn multiplexers(&self) -> Vec<Multiplexer> {
+        let has = |name: &str| self.tools.lines().any(|line| line.trim() == name);
+        [Multiplexer::Screen, Multiplexer::Tmux]
+            .into_iter()
+            .filter(|kind| has(kind.command_name()))
+            .collect()
+    }
+}
+
 /// Sessions in the output of [`LIST_COMMAND`], with the start times folded in.
 ///
-/// Ordered by pid so the cards keep their places between refreshes.
+/// Screen sessions come first, then tmux; each group is ordered so the cards keep their
+/// places between refreshes.
 pub fn parse_sessions(output: &str) -> Vec<ScreenSession> {
-    let (list, _) = split_ps(output);
-    let times = parse_start_times(output);
-    let mut sessions: Vec<ScreenSession> = list
+    let listing = listing(output);
+    let times = start_times(listing.start_times);
+    let mut sessions: Vec<ScreenSession> = listing
+        .screen
         .lines()
         .filter_map(|line| {
             let mut session = parse_line(line)?;
             if session.started.is_none() {
-                session.started = times.get(&session.pid).cloned();
+                session.started = session.pid.and_then(|pid| times.get(&pid)).cloned();
             }
             session.started = session.started.map(|text| local_start(&text));
             Some(session)
         })
         .collect();
     sessions.sort_by_key(|session| session.pid);
+    let mut tmux = parse_tmux(listing.tmux, zone_offset_seconds(listing.zone));
+    tmux.sort_by(|a, b| a.name.cmp(&b.name));
+    sessions.extend(tmux);
     sessions
 }
 
 /// When each pid started, from the `ps` half of the output.
 pub fn parse_start_times(output: &str) -> BTreeMap<u32, String> {
-    let (_, ps) = split_ps(output);
+    start_times(listing(output).start_times)
+}
+
+fn start_times(ps: &str) -> BTreeMap<u32, String> {
     let mut times = BTreeMap::new();
     for line in ps.lines() {
         let line = line.trim();
@@ -155,9 +219,35 @@ pub fn parse_start_times(output: &str) -> BTreeMap<u32, String> {
     times
 }
 
-/// The list and the start times, split where [`PS_MARKER`] sits.
-fn split_ps(output: &str) -> (&str, &str) {
-    output.split_once(PS_MARKER).unwrap_or((output, ""))
+/// Cut the answer after `marker`, keeping the text up to `next`.
+fn cut<'a>(rest: &mut &'a str, marker: &str, next: &str) -> &'a str {
+    let Some((_, after)) = rest.split_once(marker) else {
+        return "";
+    };
+    let end = if next.is_empty() {
+        after.len()
+    } else {
+        after.find(next).unwrap_or(after.len())
+    };
+    *rest = &after[end..];
+    &after[..end]
+}
+
+/// The parts of the answer to [`LIST_COMMAND`].
+fn listing(output: &str) -> Listing<'_> {
+    let mut rest = output;
+    let tools = cut(&mut rest, TOOLS_MARKER, SCREEN_MARKER);
+    let screen = cut(&mut rest, SCREEN_MARKER, PS_MARKER);
+    let start_times = cut(&mut rest, PS_MARKER, TMUX_MARKER);
+    let tmux = cut(&mut rest, TMUX_MARKER, ZONE_MARKER);
+    let zone = cut(&mut rest, ZONE_MARKER, "");
+    Listing {
+        tools,
+        screen,
+        start_times,
+        tmux,
+        zone,
+    }
 }
 
 /// One `pid.name (state)` line of `screen -ls`.
@@ -175,12 +265,75 @@ fn parse_line(line: &str) -> Option<ScreenSession> {
         return None;
     }
     let fields = &rest[end..];
+    let name = rest[..end].to_owned();
     Some(ScreenSession {
-        pid,
-        name: rest[..end].to_owned(),
+        multiplexer: Multiplexer::Screen,
+        target: format!("{pid}.{name}"),
+        name,
+        pid: Some(pid),
         state: parse_state(fields),
         started: parse_time(fields),
+        windows: None,
     })
+}
+
+/// The sessions `tmux list-sessions` printed, started times in the host's zone.
+fn parse_tmux(list: &str, offset: i64) -> Vec<ScreenSession> {
+    list.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(TMUX_FIELD);
+            let name = fields.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let attached: u32 = fields.next()?.trim().parse().ok()?;
+            let created: i64 = fields.next()?.trim().parse().ok()?;
+            let windows: Option<u32> = fields.next().and_then(|text| text.trim().parse().ok());
+            Some(ScreenSession {
+                multiplexer: Multiplexer::Tmux,
+                target: name.to_owned(),
+                name: name.to_owned(),
+                pid: None,
+                state: if attached > 0 {
+                    ScreenState::Attached
+                } else {
+                    ScreenState::Detached
+                },
+                started: Some(epoch_stamp(created + offset)),
+                windows,
+            })
+        })
+        .collect()
+}
+
+/// Seconds the host's zone is ahead of UTC, from `date +%z`.
+fn zone_offset_seconds(zone: &str) -> i64 {
+    let zone = zone.trim();
+    let (sign, digits) = match zone.as_bytes().first() {
+        Some(b'-') => (-1, &zone[1..]),
+        Some(b'+') => (1, &zone[1..]),
+        _ => return 0,
+    };
+    let digits = digits.replace(':', "");
+    let (hours, minutes) = digits.split_at(digits.len().min(2));
+    let Ok(hours) = hours.parse::<i64>() else {
+        return 0;
+    };
+    let minutes = minutes.parse::<i64>().unwrap_or(0);
+    sign * (hours * 3600 + minutes * 60)
+}
+
+/// A Unix time as `YYYY-MM-DD HH:MM:SS`, already shifted into the zone it is read in.
+fn epoch_stamp(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let (year, month, day) = wassh_core::time::civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        time / 3600,
+        (time % 3600) / 60,
+        time % 60
+    )
 }
 
 /// The state the parenthesised fields name.
@@ -270,12 +423,13 @@ fn numbers<const N: usize>(text: &str, separator: char) -> Option<[u32; N]> {
     parts.next().is_none().then_some(values)
 }
 
-/// Quote a value for the POSIX shell `screen` runs under.
+/// Quote a value for the POSIX shell the host runs commands under.
 pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// A name this pane can pass to `screen -S`: filled in and free of whitespace.
+/// A name this pane can pass to `screen -S` or `tmux -s`: filled in and free of
+/// whitespace.
 pub fn usable_name(name: &str) -> Option<&str> {
     let name = name.trim();
     (!name.is_empty() && !name.chars().any(char::is_whitespace)).then_some(name)
@@ -283,12 +437,18 @@ pub fn usable_name(name: &str) -> Option<&str> {
 
 /// Attach to `session` in this terminal, taking it over from other clients.
 pub fn attach_command(session: &ScreenSession) -> String {
-    format!("screen -d -r {}\n", session.pid)
+    match session.multiplexer {
+        Multiplexer::Screen => format!("screen -d -r {}\n", quote(&session.target)),
+        Multiplexer::Tmux => format!("tmux attach -d -t {}\n", quote(&session.target)),
+    }
 }
 
 /// Attach to `session` in this terminal, leaving other clients on it.
 pub fn attach_only_command(session: &ScreenSession) -> String {
-    format!("screen -r {}\n", session.pid)
+    match session.multiplexer {
+        Multiplexer::Screen => format!("screen -r {}\n", quote(&session.target)),
+        Multiplexer::Tmux => format!("tmux attach -t {}\n", quote(&session.target)),
+    }
 }
 
 /// What to paste to attach to `session` from another terminal.
@@ -298,32 +458,57 @@ pub fn copy_command(session: &ScreenSession) -> String {
 
 /// Detach every client from `session`.
 pub fn detach_command(session: &ScreenSession) -> String {
-    format!("screen -d {}", quote(&session.socket()))
+    match session.multiplexer {
+        Multiplexer::Screen => format!("screen -d {}", quote(&session.target)),
+        Multiplexer::Tmux => format!("tmux detach-client -s {}", quote(&session.target)),
+    }
 }
 
 /// End `session` and everything running in it.
 pub fn quit_command(session: &ScreenSession) -> String {
-    format!("screen -S {} -X quit", quote(&session.socket()))
+    match session.multiplexer {
+        Multiplexer::Screen => format!("screen -S {} -X quit", quote(&session.target)),
+        Multiplexer::Tmux => format!("tmux kill-session -t {}", quote(&session.target)),
+    }
 }
 
-/// Give `session` another name, as `screen -ls` and `screen -r` will show it.
-pub fn rename_command(socket: &str, to: &str) -> String {
-    format!("screen -S {} -X sessionname {}", quote(socket), quote(to))
+/// Give the session `kind` addresses as `target` another name.
+pub fn rename_command(kind: Multiplexer, target: &str, to: &str) -> String {
+    match kind {
+        Multiplexer::Screen => format!(
+            "screen -S {} -X sessionname {}",
+            quote(target),
+            quote(to)
+        ),
+        Multiplexer::Tmux => format!(
+            "tmux rename-session -t {} {}",
+            quote(target),
+            quote(to)
+        ),
+    }
 }
 
-/// Remove the sockets left behind by sessions that are gone.
+/// Remove the sockets left behind by screen sessions that are gone.
 pub fn wipe_command() -> &'static str {
     "screen -wipe"
 }
 
 /// Start a named session in this terminal.
-pub fn create_command(name: &str) -> String {
-    format!("screen -S {}\n", quote(name))
+pub fn create_command(kind: Multiplexer, name: &str) -> String {
+    let quoted = quote(name);
+    match kind {
+        Multiplexer::Screen => format!("screen -S {quoted}\n"),
+        Multiplexer::Tmux => format!("tmux new-session -s {quoted}\n"),
+    }
 }
 
 /// Start a named session with nobody attached to it.
-pub fn create_detached_command(name: &str) -> String {
-    format!("screen -dmS {}", quote(name))
+pub fn create_detached_command(kind: Multiplexer, name: &str) -> String {
+    let quoted = quote(name);
+    match kind {
+        Multiplexer::Screen => format!("screen -dmS {quoted}"),
+        Multiplexer::Tmux => format!("tmux new-session -d -s {quoted}"),
+    }
 }
 
 /// What a menu row does to one session.
@@ -340,15 +525,15 @@ enum MenuAction {
 
 /// A session being renamed, and the name typed so far.
 struct Rename {
-    pid: u32,
+    target: String,
+    multiplexer: Multiplexer,
     title: String,
-    socket: String,
     draft: String,
     /// The field takes the keyboard on the next frame.
     focus: bool,
 }
 
-/// The Screen helper pane.
+/// The Screens pane: the GNU Screen and tmux sessions of the session's host.
 #[derive(Default)]
 pub struct ScreenHelper {
     sessions: Vec<ScreenSession>,
@@ -360,15 +545,19 @@ pub struct ScreenHelper {
     action_running: bool,
     /// What the running change was meant to do, for the toast when it fails.
     action_note: Option<String>,
-    /// The host has no `screen`.
-    missing: bool,
-    /// Why the last list failed, when it did for a reason other than a missing screen.
+    /// The tools the host has, as its last answer named them.
+    multiplexers: Vec<Multiplexer>,
+    /// The host answered before, so an empty `multiplexers` means it has neither tool.
+    listed: bool,
+    /// Why the last list failed, when it did.
     error: Option<String>,
     new_name: String,
+    /// The tool a new session is started with.
+    new_kind: Multiplexer,
     menu: MenuState,
     menu_picks: Vec<Option<MenuAction>>,
-    /// The session the open menu belongs to.
-    menu_target: Option<u32>,
+    /// The session the open menu belongs to, by screen pid or tmux name.
+    menu_target: Option<String>,
     rename: Option<Rename>,
     toasts: Vec<(ToastKind, String)>,
     caption: Option<(String, HeaderHealth)>,
@@ -382,8 +571,8 @@ impl ScreenHelper {
 
     /// The state line the pane header shows.
     fn header_caption(&self) -> (String, HeaderHealth) {
-        if self.missing {
-            return ("no screen".to_owned(), HeaderHealth::Bad);
+        if self.listed && self.multiplexers.is_empty() {
+            return ("no multiplexer".to_owned(), HeaderHealth::Bad);
         }
         if self.sessions.is_empty() {
             return ("no sessions".to_owned(), HeaderHealth::Ok);
@@ -430,16 +619,35 @@ impl ScreenHelper {
     fn read_list(&mut self, access: &dyn CommandAccess) {
         let output = access.output(LIST_KEY).cloned().unwrap_or_default();
         let failure = access.failure(LIST_KEY).map(str::to_owned);
-        if let Some(reason) = missing_screen(&output) {
-            self.missing = true;
-            self.error = Some(reason);
-            self.sessions.clear();
-        } else {
-            self.missing = false;
-            self.error = failure.filter(|text| !text.trim().is_empty());
-            self.sessions = parse_sessions(&output.stdout);
+        self.multiplexers = listing(&output.stdout).multiplexers();
+        self.listed = true;
+        // A tool that went away must not stay the one a new session is started with.
+        if !self.multiplexers.contains(&self.new_kind)
+            && let Some(available) = self.multiplexers.first().copied()
+        {
+            self.new_kind = available;
         }
+        self.error = if self.multiplexers.is_empty() {
+            Some(
+                failure
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| NO_MULTIPLEXER.to_owned()),
+            )
+        } else {
+            failure.filter(|text| !text.trim().is_empty())
+        };
+        self.sessions = parse_sessions(&output.stdout);
         self.caption = Some(self.header_caption());
+    }
+
+    /// Whether the host has `kind` installed, as the last answer said.
+    fn has(&self, kind: Multiplexer) -> bool {
+        self.multiplexers.contains(&kind)
+    }
+
+    /// Whether the host has no multiplexer at all, as the last answer said.
+    fn missing(&self) -> bool {
+        self.listed && self.multiplexers.is_empty()
     }
 
     /// Run a change on the host.
@@ -461,9 +669,9 @@ impl ScreenHelper {
             empty_state(
                 ui,
                 palette,
-                "No Screen sessions here",
-                "GNU Screen runs on Linux and macOS hosts; this session has no shell that \
-                 knows it.",
+                "No multiplexer here",
+                "GNU Screen and tmux run on Linux and macOS hosts; this session has no shell \
+                 that knows them.",
             );
             return None;
         }
@@ -475,15 +683,15 @@ impl ScreenHelper {
         self.caption = Some(self.header_caption());
         let mut typed = None;
         self.header_row(ui, palette);
-        if self.missing {
+        if self.missing() {
             let reason = self
                 .error
                 .clone()
-                .unwrap_or_else(|| "screen is not installed on this host.".to_owned());
-            empty_state(ui, palette, "screen is not available", &reason);
+                .unwrap_or_else(|| NO_MULTIPLEXER.to_owned());
+            empty_state(ui, palette, "No multiplexer available", &reason);
             return None;
         }
-        self.new_screen_row(ui, palette, access, &mut typed);
+        self.new_session_row(ui, palette, access, &mut typed);
         if let Some(error) = self.error.clone() {
             ui.label(
                 egui::RichText::new(error)
@@ -508,7 +716,7 @@ impl ScreenHelper {
     fn header_row(&mut self, ui: &mut Ui, palette: &Palette) {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("GNU Screen sessions")
+                egui::RichText::new("Sessions")
                     .size(13.0)
                     .color(to_color32(palette.text)),
             );
@@ -529,16 +737,30 @@ impl ScreenHelper {
         });
     }
 
-    /// The name field and the two ways to start a session.
-    fn new_screen_row(
+    /// The name field, the tool to run it in, and the two ways to start a session.
+    fn new_session_row(
         &mut self,
         ui: &mut Ui,
         palette: &Palette,
         access: &mut dyn CommandAccess,
         typed: &mut Option<String>,
     ) {
-        ui.horizontal(|ui| {
-            ui.label(muted(palette, "New screen", 12.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(muted(palette, "New session", 12.0));
+            for kind in [Multiplexer::Screen, Multiplexer::Tmux] {
+                if !self.has(kind) {
+                    continue;
+                }
+                let chosen = self.new_kind == kind;
+                if Button::new(kind.command_name())
+                    .compact()
+                    .active(chosen)
+                    .show(ui, palette)
+                    .clicked()
+                {
+                    self.new_kind = kind;
+                }
+            }
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.new_name)
                     .hint_text("name")
@@ -546,19 +768,20 @@ impl ScreenHelper {
             );
             let entered =
                 field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let kind = self.new_kind;
             let name = usable_name(&self.new_name).map(str::to_owned);
             let ready = name.is_some();
             if ((entered && ready) || small_button_enabled(ui, palette, "Create", ready))
                 && let Some(name) = name.clone()
             {
-                *typed = Some(create_command(&name));
+                *typed = Some(create_command(kind, &name));
                 self.new_name.clear();
             }
             if small_button_enabled(ui, palette, "Create in background", ready)
                 && let Some(name) = name
             {
                 let note = format!("Started {name} with nobody attached");
-                self.run(access, create_detached_command(&name), note);
+                self.run(access, create_detached_command(kind, &name), note);
             }
         });
     }
@@ -575,8 +798,8 @@ impl ScreenHelper {
             empty_state(
                 ui,
                 palette,
-                "No Screen sessions",
-                "Start one with New screen above; it opens in this terminal.",
+                "No sessions",
+                "Start one with New session above; it opens in this terminal.",
             );
             return;
         }
@@ -605,9 +828,21 @@ impl ScreenHelper {
         let (rect, response) =
             ui.allocate_exact_size(egui::Vec2::new(CARD_WIDTH, CARD_HEIGHT), Sense::click());
         let hovered = response.hovered();
-        ui.painter()
-            .rect_filled(rect, RADIUS, to_color32(palette.bg_input));
-        let border = if hovered {
+        let attached = session.state.is_attached();
+        // An attached session's card is washed with the accent, so the one this terminal is
+        // on stands out before the button is read.
+        let fill = if attached {
+            let ratio = if hovered {
+                ATTACHED_HOVER_TINT
+            } else {
+                ATTACHED_TINT
+            };
+            to_color32(wassh_core::colors::tint(palette.accent, palette.bg_input, ratio))
+        } else {
+            to_color32(palette.bg_input)
+        };
+        ui.painter().rect_filled(rect, RADIUS, fill);
+        let border = if hovered || attached {
             palette.accent
         } else {
             palette.border
@@ -623,33 +858,53 @@ impl ScreenHelper {
         }
         // A session screen named itself has no chosen name; the socket is where its tty name
         // still shows.
-        let response = if session.is_named() {
-            response
-        } else {
-            response.on_hover_text(format!("Socket {}", session.socket()))
+        let response = match (session.multiplexer, session.is_named()) {
+            (Multiplexer::Screen, false) => {
+                response.on_hover_text(format!("Socket {}", session.target))
+            }
+            _ => response,
         };
         let inner = rect.shrink(CARD_PADDING);
         // Everything but the buttons is painted, not laid out as widgets: a label on top of
         // the card would take the pointer, and then the card itself would never be clicked.
         let painter = ui.painter().with_clip_rect(inner.intersect(ui.clip_rect()));
+        // The tool's name sits in the corner, so a tmux session reads differently from a
+        // screen one at a glance.
+        let tag = painter.layout_no_wrap(
+            session.multiplexer.command_name().to_owned(),
+            egui::FontId::proportional(FACT_SIZE),
+            to_color32(palette.text_muted),
+        );
+        painter.galley(
+            egui::pos2(inner.right() - tag.size().x, inner.top()),
+            tag.clone(),
+            to_color32(palette.text_muted),
+        );
         let mut y = inner.top();
         let title = truncating_galley(
             ui,
             session.title(),
             TITLE_SIZE,
             to_color32(palette.text),
-            inner.width(),
+            inner.width() - tag.size().x - TAG_GAP,
         );
         let title_height = title.size().y;
         painter.galley(egui::pos2(inner.left(), y), title, to_color32(palette.text));
         y += title_height + 2.0;
-        let facts = match &session.started {
-            Some(started) => format!("PID {} · started {started}", session.pid),
-            None => format!("PID {}", session.pid),
-        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(pid) = session.pid {
+            parts.push(format!("PID {pid}"));
+        }
+        if let Some(windows) = session.windows {
+            let noun = if windows == 1 { "window" } else { "windows" };
+            parts.push(format!("{windows} {noun}"));
+        }
+        if let Some(started) = &session.started {
+            parts.push(format!("started {started}"));
+        }
         let facts = truncating_galley(
             ui,
-            facts,
+            parts.join(" · "),
             FACT_SIZE,
             to_color32(palette.text_muted),
             inner.width(),
@@ -665,13 +920,11 @@ impl ScreenHelper {
         );
         let mut buttons_ui = ui.new_child(
             UiBuilder::new()
-                .id_salt(("wassh-screen-card-buttons", session.pid))
+                .id_salt(("wassh-screen-card-buttons", &session.target))
                 .max_rect(buttons)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        // The single button tells the state: an attached session offers to detach it,
-        // highlighted so the card says who is on it without a separate tag.
-        let attached = session.state.is_attached();
+        // The single button tells the state: an attached session offers to detach it.
         let action = if attached { "Detach" } else { "Attach" };
         if Button::new(action)
             .compact()
@@ -695,7 +948,7 @@ impl ScreenHelper {
             let (items, picks) = session_menu(session);
             self.menu.open_at(at, items);
             self.menu_picks = picks;
-            self.menu_target = Some(session.pid);
+            self.menu_target = Some(session.target.clone());
         }
     }
 
@@ -707,13 +960,13 @@ impl ScreenHelper {
         access: &mut dyn CommandAccess,
         typed: &mut Option<String>,
     ) {
-        let Some(pid) = self.menu_target.take() else {
+        let Some(target) = self.menu_target.take() else {
             return;
         };
         let Some(session) = self
             .sessions
             .iter()
-            .find(|session| session.pid == pid)
+            .find(|session| session.target == target)
             .cloned()
         else {
             return;
@@ -734,9 +987,9 @@ impl ScreenHelper {
             }
             MenuAction::Rename => {
                 self.rename = Some(Rename {
-                    pid: session.pid,
+                    target: session.target.clone(),
+                    multiplexer: session.multiplexer,
                     title: session.title(),
-                    socket: session.socket(),
                     draft: session.title(),
                     focus: true,
                 });
@@ -761,15 +1014,18 @@ impl ScreenHelper {
         let mut entered = false;
         let response = modal(
             ui.ctx(),
-            ("wassh-screen-rename", rename.pid),
+            ("wassh-screen-rename", &rename.target),
             palette,
             &format!("Rename {}", rename.title),
             dialog_width(ui.ctx(), RENAME_DIALOG_WIDTH),
             |ui| {
                 ui.label(muted(
                     palette,
-                    "Screen keeps the session running. The new name is what `screen -ls` and \
-                     `screen -r` show.",
+                    &format!(
+                        "{} keeps the session running. The new name is what it, and the \
+                         attach command, show.",
+                        rename.multiplexer.command_name()
+                    ),
                     11.0,
                 ));
                 ui.add_space(6.0);
@@ -794,7 +1050,7 @@ impl ScreenHelper {
         match decision {
             Some(true) => {
                 if let Some(name) = usable_name(&rename.draft).map(str::to_owned) {
-                    let command = rename_command(&rename.socket, &name);
+                    let command = rename_command(rename.multiplexer, &rename.target, &name);
                     self.run(access, command, format!("Renamed to {name}"));
                 }
             }
@@ -840,26 +1096,6 @@ fn session_menu(session: &ScreenSession) -> (Vec<MenuItem>, Vec<Option<MenuActio
     (items, picks)
 }
 
-/// Why the host said the list could not be made, when `screen` is what it is missing.
-fn missing_screen(output: &CommandOutput) -> Option<String> {
-    if !parse_sessions(&output.stdout).is_empty() {
-        return None;
-    }
-    let stderr = output.stderr.to_ascii_lowercase();
-    let missing = stderr.contains("not found")
-        || stderr.contains("no such file or directory")
-        || output.code == Some(127);
-    if !missing {
-        return None;
-    }
-    Some(
-        output
-            .error_line()
-            .map(str::to_owned)
-            .unwrap_or_else(|| "screen is not installed on this host.".to_owned()),
-    )
-}
-
 /// Why a change failed, when it did.
 fn action_failure(access: &dyn CommandAccess) -> Option<String> {
     if let Some(failure) = access.failure(ACTION_KEY) {
@@ -873,8 +1109,8 @@ fn action_failure(access: &dyn CommandAccess) -> Option<String> {
         output
             .error_line()
             .map(str::to_owned)
-            .or_else(|| output.code.map(|code| format!("screen exited with {code}")))
-            .unwrap_or_else(|| "screen did not say why".to_owned()),
+            .or_else(|| output.code.map(|code| format!("the command exited with {code}")))
+            .unwrap_or_else(|| "the command did not say why".to_owned()),
     )
 }
 
@@ -926,6 +1162,7 @@ impl Plugin for ScreenHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::CommandOutput;
 
     #[derive(Default)]
     struct Stub {
@@ -981,7 +1218,24 @@ mod tests {
         }
     }
 
-    const LISTED: &str = "There are screens on:\n\
+    /// A `screen -ls` answer, wrapped in the sections [`LIST_COMMAND`] prints around it.
+    fn screen_only(list: &str) -> Vec<ScreenSession> {
+        parse_sessions(&format!(
+            "{TOOLS_MARKER}\nscreen\n{SCREEN_MARKER}\n{list}\n{PS_MARKER}\n{TMUX_MARKER}\n{ZONE_MARKER}\n+0000\n"
+        ))
+    }
+
+    /// A `tmux list-sessions` answer on a host whose zone is `zone`.
+    fn tmux_only(list: &str, zone: &str) -> Vec<ScreenSession> {
+        parse_sessions(&format!(
+            "{TOOLS_MARKER}\ntmux\n{SCREEN_MARKER}\n{PS_MARKER}\n{TMUX_MARKER}\n{list}\n{ZONE_MARKER}\n{zone}\n"
+        ))
+    }
+
+    const LISTED: &str = "__WASSH_TOOLS__\n\
+        screen\n\
+        __WASSH_SCREEN__\n\
+        There are screens on:\n\
         \t4242.main\t(11/30/2026 09:14:52)\t(Detached)\n\
         \t4343.pts-0.host\t(Attached)\n\
         \t4444.gone\t(Dead ???)\n\
@@ -989,7 +1243,10 @@ mod tests {
         __WASSH_PS__\n\
         \x204242 Mon Dec  1 09:14:52 2026\n\
         \x204343 Mon Dec  1 10:01:00 2026\n\
-        \x204444 Mon Dec  1 10:02:00 2026\n";
+        \x204444 Mon Dec  1 10:02:00 2026\n\
+        __WASSH_TMUX__\n\
+        __WASSH_ZONE__\n\
+        +0100\n";
 
     fn sessions() -> Vec<ScreenSession> {
         parse_sessions(LISTED)
@@ -998,6 +1255,8 @@ mod tests {
     fn pane() -> ScreenHelper {
         ScreenHelper {
             sessions: sessions(),
+            multiplexers: vec![Multiplexer::Screen],
+            listed: true,
             asked_at: Some(Instant::now()),
             ..ScreenHelper::default()
         }
@@ -1007,7 +1266,8 @@ mod tests {
     fn the_list_is_read_into_named_and_unnamed_sessions() {
         let sessions = sessions();
         assert_eq!(sessions.len(), 3);
-        assert_eq!(sessions[0].pid, 4242);
+        assert_eq!(sessions[0].pid, Some(4242));
+        assert_eq!(sessions[0].target, "4242.main");
         assert_eq!(sessions[0].title(), "main");
         assert_eq!(sessions[0].state, ScreenState::Detached);
         assert_eq!(
@@ -1036,7 +1296,7 @@ mod tests {
             \t4.d\t(Remote or dead)\n\
             \t5.e\t(Unreachable)\n\
             \t6.f\t(Something else)";
-        let states: Vec<_> = parse_sessions(listed)
+        let states: Vec<_> = screen_only(listed)
             .into_iter()
             .map(|session| session.state)
             .collect();
@@ -1055,28 +1315,93 @@ mod tests {
 
     #[test]
     fn the_summary_lines_and_a_host_without_sockets_are_not_sessions() {
-        assert!(parse_sessions("No Sockets found in /run/screen/S-alice.\n").is_empty());
+        assert!(screen_only("No Sockets found in /run/screen/S-alice.\n").is_empty());
         assert!(parse_sessions("").is_empty());
         assert!(
-            parse_sessions("There are screens on:\n\n2 Sockets in /run/screen/S-alice.\n")
-                .is_empty()
+            screen_only("There are screens on:\n\n2 Sockets in /run/screen/S-alice.\n").is_empty()
         );
         // A name without a pid, and a pid without a name, are skipped.
-        assert!(parse_sessions("\tmain\t(Detached)\n\t1234.\t(Detached)\n").is_empty());
+        assert!(screen_only("\tmain\t(Detached)\n\t1234.\t(Detached)\n").is_empty());
     }
 
     #[test]
     fn a_session_name_with_a_dot_keeps_everything_after_it() {
-        let sessions = parse_sessions("\t77.work.2\t(Detached)");
+        let sessions = screen_only("\t77.work.2\t(Detached)");
         assert_eq!(sessions[0].name, "work.2");
-        assert_eq!(sessions[0].socket(), "77.work.2");
+        assert_eq!(sessions[0].target, "77.work.2");
     }
 
     #[test]
     fn the_cards_keep_their_places_between_refreshes() {
-        let sessions = parse_sessions("\t9.late\t(Detached)\n\t2.early\t(Detached)");
+        let sessions = screen_only("\t9.late\t(Detached)\n\t2.early\t(Detached)");
         let pids: Vec<_> = sessions.iter().map(|session| session.pid).collect();
-        assert_eq!(pids, [2, 9]);
+        assert_eq!(pids, [Some(2), Some(9)]);
+    }
+
+    #[test]
+    fn tmux_sessions_are_read_with_their_state_and_start() {
+        // 1730000000 is 2024-10-27 03:33:20 UTC; the host's zone is an hour ahead.
+        let sessions = tmux_only("build\t0\t1730000000\t3\nwork\t2\t1730000000\t1\n", "+0100");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].multiplexer, Multiplexer::Tmux);
+        assert_eq!(sessions[0].target, "build");
+        assert_eq!(sessions[0].title(), "build");
+        assert_eq!(sessions[0].state, ScreenState::Detached);
+        assert_eq!(sessions[0].windows, Some(3));
+        assert_eq!(sessions[0].pid, None);
+        assert_eq!(
+            sessions[0].started.as_deref(),
+            Some("2024-10-27 04:33:20"),
+            "the creation time is shown in the host's zone"
+        );
+        assert_eq!(sessions[1].state, ScreenState::Attached);
+        assert_eq!(sessions[1].windows, Some(1));
+    }
+
+    #[test]
+    fn a_negative_zone_moves_the_start_back() {
+        let sessions = tmux_only("build\t1\t1730000000\t1\n", "-0500");
+        assert_eq!(sessions[0].started.as_deref(), Some("2024-10-26 22:33:20"));
+        // A host that cannot say where it is prints UTC.
+        let sessions = tmux_only("build\t1\t1730000000\t1\n", "");
+        assert_eq!(sessions[0].started.as_deref(), Some("2024-10-27 03:33:20"));
+        // A zone that is not a whole number of hours moves the stamp by its minutes too.
+        let sessions = tmux_only("build\t1\t1730000000\t1\n", "+0530");
+        assert_eq!(sessions[0].started.as_deref(), Some("2024-10-27 09:03:20"));
+    }
+
+    #[test]
+    fn both_tools_sessions_are_listed_with_screen_first() {
+        let listed = format!(
+            "{TOOLS_MARKER}\nscreen\ntmux\n{SCREEN_MARKER}\n\t42.main\t(Detached)\n\
+             {PS_MARKER}\n{TMUX_MARKER}\nbuild\t1\t1730000000\t2\n{ZONE_MARKER}\n+0000\n"
+        );
+        let sessions = parse_sessions(&listed);
+        let kinds: Vec<_> = sessions
+            .iter()
+            .map(|session| (session.multiplexer, session.target.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (Multiplexer::Screen, "42.main"),
+                (Multiplexer::Tmux, "build")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tools_the_host_named_are_read() {
+        let listed = format!(
+            "{TOOLS_MARKER}\ntmux\n{SCREEN_MARKER}\n{PS_MARKER}\n{TMUX_MARKER}\n{ZONE_MARKER}\n+0000\n"
+        );
+        assert_eq!(
+            listing(&listed).multiplexers(),
+            [Multiplexer::Tmux],
+            "a host with only tmux offers only tmux"
+        );
+        let none = format!("{TOOLS_MARKER}\n{SCREEN_MARKER}\n");
+        assert!(listing(&none).multiplexers().is_empty());
     }
 
     #[test]
@@ -1104,24 +1429,55 @@ mod tests {
     #[test]
     fn every_action_sends_the_command_a_user_would_type() {
         let session = &sessions()[0];
-        assert_eq!(attach_command(session), "screen -d -r 4242\n");
-        assert_eq!(attach_only_command(session), "screen -r 4242\n");
-        assert_eq!(copy_command(session), "screen -r 4242");
+        assert_eq!(attach_command(session), "screen -d -r '4242.main'\n");
+        assert_eq!(attach_only_command(session), "screen -r '4242.main'\n");
+        assert_eq!(copy_command(session), "screen -r '4242.main'");
         assert_eq!(detach_command(session), "screen -d '4242.main'");
         assert_eq!(quit_command(session), "screen -S '4242.main' -X quit");
         assert_eq!(
-            rename_command("4242.main", "build"),
+            rename_command(Multiplexer::Screen, "4242.main", "build"),
             "screen -S '4242.main' -X sessionname 'build'"
         );
         assert_eq!(wipe_command(), "screen -wipe");
-        assert_eq!(create_command("build"), "screen -S 'build'\n");
-        assert_eq!(create_detached_command("build"), "screen -dmS 'build'");
+        assert_eq!(
+            create_command(Multiplexer::Screen, "build"),
+            "screen -S 'build'\n"
+        );
+        assert_eq!(
+            create_detached_command(Multiplexer::Screen, "build"),
+            "screen -dmS 'build'"
+        );
+    }
+
+    #[test]
+    fn a_tmux_session_sends_tmux_commands() {
+        let session = &tmux_only("build\t1\t1730000000\t2\n", "+0000")[0];
+        assert_eq!(attach_command(session), "tmux attach -d -t 'build'\n");
+        assert_eq!(attach_only_command(session), "tmux attach -t 'build'\n");
+        assert_eq!(copy_command(session), "tmux attach -t 'build'");
+        assert_eq!(detach_command(session), "tmux detach-client -s 'build'");
+        assert_eq!(quit_command(session), "tmux kill-session -t 'build'");
+        assert_eq!(
+            rename_command(Multiplexer::Tmux, "build", "work"),
+            "tmux rename-session -t 'build' 'work'"
+        );
+        assert_eq!(
+            create_command(Multiplexer::Tmux, "work"),
+            "tmux new-session -s 'work'\n"
+        );
+        assert_eq!(
+            create_detached_command(Multiplexer::Tmux, "work"),
+            "tmux new-session -d -s 'work'"
+        );
     }
 
     #[test]
     fn a_name_is_quoted_for_the_shell() {
         assert_eq!(quote("it's"), r"'it'\''s'");
-        assert_eq!(create_command("it's"), "screen -S 'it'\\''s'\n");
+        assert_eq!(
+            create_command(Multiplexer::Screen, "it's"),
+            "screen -S 'it'\\''s'\n"
+        );
     }
 
     #[test]
@@ -1169,22 +1525,39 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_screen_says_so_instead_of_listing_nothing() {
+    fn a_host_without_a_multiplexer_says_so_instead_of_listing_nothing() {
         let mut pane = ScreenHelper::default();
         let mut access = Stub::default();
         pane.poll(&mut access);
-        access.finish(
-            LIST_KEY,
-            CommandOutput {
-                stdout: String::new(),
-                stderr: "sh: 1: screen: not found".to_owned(),
-                code: Some(127),
-            },
+        let listed = format!(
+            "{TOOLS_MARKER}\n{SCREEN_MARKER}\n{PS_MARKER}\n{TMUX_MARKER}\n{ZONE_MARKER}\n"
         );
+        access.finish(LIST_KEY, output(&listed, Some(0)));
         pane.poll(&mut access);
-        assert!(pane.missing);
-        assert_eq!(pane.header_status(), Some(("no screen", HeaderHealth::Bad)));
-        assert_eq!(pane.error.as_deref(), Some("sh: 1: screen: not found"));
+        assert!(pane.missing(), "the pane must not list an empty set");
+        assert_eq!(
+            pane.header_status(),
+            Some(("no multiplexer", HeaderHealth::Bad))
+        );
+        assert_eq!(pane.error.as_deref(), Some(NO_MULTIPLEXER));
+    }
+
+    #[test]
+    fn a_new_session_starts_in_a_tool_the_host_has() {
+        let mut pane = ScreenHelper::default();
+        let mut access = Stub::default();
+        pane.poll(&mut access);
+        let listed = format!(
+            "{TOOLS_MARKER}\ntmux\n{SCREEN_MARKER}\n{PS_MARKER}\n{TMUX_MARKER}\n{ZONE_MARKER}\n"
+        );
+        access.finish(LIST_KEY, output(&listed, Some(0)));
+        pane.poll(&mut access);
+        assert_eq!(
+            pane.new_kind,
+            Multiplexer::Tmux,
+            "a tmux-only host starts sessions in tmux"
+        );
+        assert!(!pane.missing());
     }
 
     #[test]
@@ -1349,6 +1722,38 @@ mod tests {
             .map(|(rect, _)| rect.center())
     }
 
+    /// The background each session card is painted with, in the order they are drawn.
+    fn card_fills(pane: &mut ScreenHelper, access: &mut Stub) -> Vec<egui::Color32> {
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            pane.draw(ui, &palette, access, true);
+        });
+        let fills: Vec<_> = std::mem::take(&mut output.shapes)
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                // The card's fill, not the transparent outline drawn on top of it.
+                egui::Shape::Rect(rect)
+                    if rect.fill != egui::Color32::TRANSPARENT
+                        && (rect.rect.size() - egui::vec2(CARD_WIDTH, CARD_HEIGHT)).length()
+                            < 0.5 =>
+                {
+                    Some(rect.fill)
+                }
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        fills
+    }
+
     #[test]
     fn the_cards_show_each_session_with_its_pid_and_time() {
         let mut pane = pane();
@@ -1373,6 +1778,75 @@ mod tests {
     }
 
     #[test]
+    fn a_tmux_card_names_its_tool_and_its_windows() {
+        let mut pane = pane();
+        pane.sessions = tmux_only("build\t0\t1730000000\t3\n", "+0100");
+        let mut access = Stub::default();
+        let (_, texts) = painted(&mut pane, &mut access, Vec::new());
+        assert!(texts.iter().any(|(_, text)| text == "build"));
+        assert!(
+            texts.iter().any(|(_, text)| text.contains("3 windows")),
+            "the card counts the session's windows: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(_, text)| text == Multiplexer::Tmux.command_name()),
+            "the card names the tool that runs it: {texts:?}"
+        );
+        assert!(texts.iter().any(|(_, text)| text == "Attach"));
+    }
+
+    #[test]
+    fn a_new_session_starts_in_the_tool_whose_button_was_clicked() {
+        let mut pane = pane();
+        pane.sessions.clear();
+        pane.multiplexers = vec![Multiplexer::Screen, Multiplexer::Tmux];
+        pane.new_kind = Multiplexer::Screen;
+        let mut access = Stub::default();
+        let (_, texts) = painted(&mut pane, &mut access, Vec::new());
+        let at = centre_of(&texts, Multiplexer::Tmux.command_name())
+            .expect("the row offers both tools");
+        painted(
+            &mut pane,
+            &mut access,
+            click_at(at, egui::PointerButton::Primary),
+        );
+        assert_eq!(pane.new_kind, Multiplexer::Tmux);
+        pane.new_name = "build".to_owned();
+        let (_, texts) = painted(&mut pane, &mut access, Vec::new());
+        let at = centre_of(&texts, "Create").expect("the row offers to create");
+        let (typed, _) = painted(
+            &mut pane,
+            &mut access,
+            click_at(at, egui::PointerButton::Primary),
+        );
+        assert_eq!(typed.as_deref(), Some("tmux new-session -s 'build'\n"));
+    }
+
+    #[test]
+    fn an_attached_sessions_card_is_washed_with_the_accent() {
+        let mut pane = pane();
+        let mut access = Stub::default();
+        let palette = Palette::dark();
+        let fills = card_fills(&mut pane, &mut access);
+        assert_eq!(fills.len(), 3, "one card per session: {fills:?}");
+        let attached = to_color32(wassh_core::colors::tint(
+            palette.accent,
+            palette.bg_input,
+            ATTACHED_TINT,
+        ));
+        assert_eq!(
+            fills.iter().filter(|fill| **fill == attached).count(),
+            1,
+            "the attached card is tinted and the others are not: {fills:?}"
+        );
+        assert_eq!(
+            fills.iter().filter(|fill| **fill == to_color32(palette.bg_input)).count(),
+            2,
+            "only the attached card leaves the plain background: {fills:?}"
+        );
+    }
+
+    #[test]
     fn clicking_a_card_asks_the_terminal_to_attach() {
         let mut pane = pane();
         let mut access = Stub::default();
@@ -1383,7 +1857,7 @@ mod tests {
             &mut access,
             click_at(at, egui::PointerButton::Primary),
         );
-        assert_eq!(typed.as_deref(), Some("screen -d -r 4242\n"));
+        assert_eq!(typed.as_deref(), Some("screen -d -r '4242.main'\n"));
     }
 
     #[test]
@@ -1414,6 +1888,6 @@ mod tests {
         let at = centre_of(&texts, "main").expect("the card drew its name");
         right_click(&mut pane, &mut access, at);
         assert!(pane.menu.is_open(), "the card's menu opened");
-        assert_eq!(pane.menu_target, Some(4242));
+        assert_eq!(pane.menu_target.as_deref(), Some("4242.main"));
     }
 }

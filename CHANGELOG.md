@@ -6,12 +6,13 @@
 
 - A group's right-click menu offers **Add host…**, which opens the new-host dialog with the host
   already filed into that group.
-- A **Screens** panel lists the GNU Screen sessions on the session's host as cards, with each
-  session's name (or its process id when it has none), when it started (shown year-first, not in
-  the host's order) and whether anyone is attached — the card's button reads Attach, and turns
-  into a highlighted Detach while someone is on the session. Click a card to take the session
-  over in the tab's terminal; the panel can also start a new named session, give one another
-  name, or end it, from its card or right-click menu.
+- A **Screens** panel lists the GNU Screen and tmux sessions on the session's host as cards, each
+  card naming the tool that runs it, the session's name (or its process id when it has none), when
+  it started (shown year-first, not in the host's order) and whether anyone is attached — the
+  card's button reads Attach, and turns into a Detach while someone is on the session, whose whole
+  card is washed with the accent. Click a card to take the session over in the tab's terminal; the
+  panel can also start a new named session in either tool, give one another name, or end it, from
+  its card or right-click menu.
 - Bots for the AI agent: **code review**, **testing**, **server security audit** and
   **debugging**, each with its own method and tools. The chat hands a task to one with
   `spawn_subagent`'s `bot`, and the bot runs it in a worker with its own short prompt — the

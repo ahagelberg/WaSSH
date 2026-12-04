@@ -158,8 +158,8 @@ impl PluginId {
                  WaSSH's own SSH connection."
             }
             Self::ScreenHelper => {
-                "List the GNU Screen sessions on the host, attach to one in the terminal, and \
-                 detach, rename or end it."
+                "List the GNU Screen and tmux sessions on the host, attach to one in the \
+                 terminal, and detach, rename or end it."
             }
         }
     }
