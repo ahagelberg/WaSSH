@@ -79,6 +79,12 @@ const CHARS_PER_TOKEN: usize = 4;
 const PROMPT_OVERHEAD_TOKENS: usize = 4_000;
 /// Context window of a model the settings do not name.
 const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 128_000;
+/// Tokens reserved for a compact summary response.
+const SUMMARY_MAX_TOKENS: usize = 512;
+/// Tokens reserved for summary instructions and estimation margin.
+const SUMMARY_CONTEXT_RESERVE_TOKENS: usize = 256;
+/// Room reserved for the rolling-summary labels.
+const SUMMARY_CONTEXT_LABEL_CHARS: usize = 128;
 /// Messages that stay when the conversation is compacted.
 const COMPACT_KEEP_MESSAGES: usize = 6;
 /// Where the compacted part of the conversation sits in the system prompt.
@@ -1026,6 +1032,36 @@ fn context_window(settings: &serde_json::Map<String, Value>, model: &str) -> usi
         }
     }
     DEFAULT_CONTEXT_WINDOW_TOKENS
+}
+
+/// Source text per compact-summary request, leaving room for the previous summary and reply.
+fn compact_summary_chunk_chars(window: usize) -> Option<usize> {
+    let chars = window
+        .checked_sub(SUMMARY_MAX_TOKENS * 2 + SUMMARY_CONTEXT_RESERVE_TOKENS)?
+        .checked_mul(CHARS_PER_TOKEN)?
+        .checked_sub(SUMMARY_CONTEXT_LABEL_CHARS)?;
+    (chars > 0).then_some(chars)
+}
+
+/// Split transcript text at line boundaries where possible without exceeding the character cap.
+fn summary_chunks(transcript: &str, max_chars: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut remaining = transcript;
+    while !remaining.is_empty() {
+        let mut end = remaining
+            .char_indices()
+            .nth(max_chars)
+            .map_or(remaining.len(), |(index, _)| index);
+        if end < remaining.len()
+            && let Some(line_end) = remaining[..end].rfind('\n')
+            && line_end > 0
+        {
+            end = line_end + 1;
+        }
+        chunks.push(&remaining[..end]);
+        remaining = &remaining[end..];
+    }
+    chunks
 }
 
 /// Read a settings value as a rule list: one pattern per line or array item.
@@ -2384,39 +2420,83 @@ far as the task needs, then answer with what you would change, where, and why."
             SummaryMode::Compact => self.agent.folded_text(cut),
             _ => self.agent.transcript_text(),
         };
+        let window = context_window(settings, &self.model);
         let model = self.model.clone();
         let key = self.keys.get(&provider.id).cloned().unwrap_or_default();
         let (sender, events) = std::sync::mpsc::channel();
         let _ = host;
-        let _ = settings;
         std::thread::spawn(move || {
-            let request = CompletionRequest {
-                base_url: provider.base_url,
-                api_key: key,
-                protocol: provider.protocol,
-                model,
-                system: SUMMARY_SYSTEM_PROMPT.to_owned(),
-                current: String::new(),
-                messages: vec![super::protocol::ApiMessage::User {
-                    content: transcript,
-                    images: Vec::new(),
-                }],
-                tools: Vec::new(),
-                max_tokens: 1_024,
+            let result = if mode == SummaryMode::Compact {
+                let Some(chunk_chars) = compact_summary_chunk_chars(window) else {
+                    let _ = sender.send(Err(format!(
+                        "The model's {window}-token context window is too small to compact this chat."
+                    )));
+                    return;
+                };
+                let mut summary = String::new();
+                for chunk in summary_chunks(&transcript, chunk_chars) {
+                    let content = if summary.is_empty() {
+                        chunk.to_owned()
+                    } else {
+                        format!("Previous summary:\n{summary}\n\nNew conversation:\n{chunk}")
+                    };
+                    let request = CompletionRequest {
+                        base_url: provider.base_url.clone(),
+                        api_key: key.clone(),
+                        protocol: provider.protocol,
+                        model: model.clone(),
+                        system: SUMMARY_SYSTEM_PROMPT.to_owned(),
+                        current: String::new(),
+                        messages: vec![super::protocol::ApiMessage::User {
+                            content,
+                            images: Vec::new(),
+                        }],
+                        tools: Vec::new(),
+                        max_tokens: SUMMARY_MAX_TOKENS as u32,
+                    };
+                    match complete_blocking(&request) {
+                        Ok(completion) if !completion.text.trim().is_empty() => {
+                            summary = completion.text.trim().to_owned();
+                        }
+                        Ok(_) => {
+                            let _ = sender
+                                .send(Err("The provider returned an empty summary.".to_owned()));
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Err(error));
+                            return;
+                        }
+                    }
+                }
+                Ok(summary)
+            } else {
+                let request = CompletionRequest {
+                    base_url: provider.base_url,
+                    api_key: key,
+                    protocol: provider.protocol,
+                    model,
+                    system: SUMMARY_SYSTEM_PROMPT.to_owned(),
+                    current: String::new(),
+                    messages: vec![super::protocol::ApiMessage::User {
+                        content: transcript,
+                        images: Vec::new(),
+                    }],
+                    tools: Vec::new(),
+                    max_tokens: 1_024,
+                };
+                complete_blocking(&request)
+                    .map(|completion| completion.text.trim().to_owned())
             };
-            let result =
-                complete_blocking(&request).map(|completion| completion.text.trim().to_owned());
             let _ = sender.send(result);
         });
         self.summary = Some((mode, cut, events));
     }
 
-    /// Compact the conversation once it would no longer fit the model's context window.
+    /// Compact the conversation before it would no longer fit the model's context window.
     ///
-    /// Off unless the host switched automatic compaction on: the model's window comes from
-    /// the per-model settings rows, so a local model with a small window would otherwise be
-    /// folded long before the user expects it. Only an idle chat is compacted: folding under
-    /// a running turn would take away what it is answering.
+    /// Only an idle chat is compacted: folding under a running turn would take away what it
+    /// is answering.
     fn compact_if_needed(&mut self, settings: &serde_json::Map<String, Value>, host: &str) {
         if self.summary.is_some()
             || self.agent.blocked()
@@ -2425,7 +2505,7 @@ far as the task needs, then answer with what you would change, where, and why."
             || !settings
                 .get(SETTING_AUTO_COMPACT)
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
+                .unwrap_or(true)
         {
             return;
         }
@@ -6985,6 +7065,7 @@ mod tests {
     /// Pane widths the layout tests draw at.
     const WIDE_PANE: f32 = 560.0;
     const NARROW_PANE: f32 = 120.0;
+    const ONE_CHAT_RESPONSE: usize = 1;
     const PROMPT_SCROLL_TOP_TOLERANCE: f32 = 20.0;
     /// Highest a pinned bubble's text may start: the transcript sits just under the
     /// pane's own controls.
@@ -7206,11 +7287,22 @@ mod tests {
         body: &'static str,
         models: &'static str,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
+        answering_repeated(content_type, body, models, ONE_CHAT_RESPONSE)
+    }
+
+    /// A provider stand-in that answers a bounded number of chat calls.
+    fn answering_repeated(
+        content_type: &'static str,
+        body: &'static str,
+        models: &'static str,
+        chat_responses: usize,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().expect("the bound address").port();
         let (sender, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let mut chat_count = 0;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else {
                     break;
@@ -7229,7 +7321,10 @@ mod tests {
                 let _ = stream.write_all(reply.as_bytes());
                 if !path.contains("models") {
                     let _ = sender.send(request);
-                    break;
+                    chat_count += 1;
+                    if chat_count >= chat_responses {
+                        break;
+                    }
                 }
             }
         });
@@ -7490,6 +7585,7 @@ mod tests {
         const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
         let (base_url, requests) = answering("application/json", SUMMARY, MODELS);
         let (mut settings, mut plugin) = chat_over_its_window(&base_url, true);
+        settings.remove(SETTING_AUTO_COMPACT);
         let filler = "detail ".repeat(400);
         let ctx = egui::Context::default();
         for _ in 0..50 {
@@ -7540,6 +7636,60 @@ mod tests {
             !request.contains("question 4"),
             "only what is being folded goes to the summariser: {request}"
         );
+    }
+
+    #[test]
+    fn an_oversized_chat_is_summarized_in_context_sized_chunks() {
+        const CONTEXT_TOKENS: usize = 2_500;
+        const SUMMARY_REQUESTS: usize = 4;
+        const SUMMARY: &str =
+            "{\"choices\":[{\"message\":{\"content\":\"Goal: ship the daemon\"}}]}";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, requests) =
+            answering_repeated("application/json", SUMMARY, MODELS, SUMMARY_REQUESTS);
+        let (mut settings, mut plugin) = chat_over_its_window(&base_url, true);
+        settings.insert(
+            SETTING_MODEL_CONTEXTS.to_owned(),
+            json!([{ "model": "test-model", "tokens": CONTEXT_TOKENS }]),
+        );
+        let ctx = egui::Context::default();
+        for _ in 0..50 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            if !plugin.agent.compacted.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            plugin.agent.compacted,
+            ["Goal: ship the daemon"],
+            "the chunked summary did not complete: error {:?}, pending {}, requests {}",
+            plugin.error,
+            plugin.summary.is_some(),
+            requests.try_iter().count()
+        );
+        for _ in 0..SUMMARY_REQUESTS {
+            let request = requests
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("each summary chunk was sent");
+            let body = request
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("the request has a body");
+            let payload: Value = serde_json::from_str(body).expect("the request body is JSON");
+            let content = payload["messages"][0]["content"]
+                .as_str()
+                .expect("the request contains the summary input");
+            let input_budget =
+                (CONTEXT_TOKENS - SUMMARY_MAX_TOKENS - SUMMARY_CONTEXT_RESERVE_TOKENS)
+                    * CHARS_PER_TOKEN;
+            assert!(
+                content.chars().count() <= input_budget,
+                "summary input exceeds the model window: {} > {input_budget}",
+                content.chars().count()
+            );
+        }
     }
 
     #[test]
@@ -9201,7 +9351,7 @@ mod tests {
     }
 
     #[test]
-    fn the_compact_command_is_the_only_way_to_fold_when_automatic_compaction_is_off() {
+    fn compact_command_folds_a_chat_when_requested() {
         let (base_url, _requests) = provider("", "{\"data\":[]}");
         let mut settings: serde_json::Map<String, Value> = [(
             PROVIDERS_KEY.to_owned(),
@@ -9223,15 +9373,11 @@ mod tests {
             assert!(plugin.agent.push_user(&format!("question {step}"), UserMeta::default()));
         }
 
-        // Automatic compaction is off by default, however long the chat is.
-        assert!(
-            !settings
-                .get(SETTING_AUTO_COMPACT)
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        );
         plugin.compact_if_needed(&settings, "dev");
-        assert!(plugin.summary.is_none(), "compaction ran on its own");
+        assert!(
+            plugin.summary.is_none(),
+            "a short chat stays below the default context window"
+        );
 
         // Asking for it folds the older part, and says so when there is nothing to fold.
         plugin.run_command(COMPACT_COMMAND, &settings, "dev");

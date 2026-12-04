@@ -555,10 +555,10 @@ const AI_AGENT_APP: &[SettingsField] = &[
     boolean(
         "autoCompact",
         "Compact long chats automatically",
-        false,
+        true,
         "Summarise the older part of the chat into the prompt once it would no longer fit the \
-model's context window. Off by default: the Compact button and /compact fold the chat whenever \
-you ask them to.",
+model's context window. On by default; turn this off to compact only when you use the Compact \
+button or /compact.",
     ),
     number(
         "maxSubagents",
@@ -1415,6 +1415,7 @@ mod tests {
             ]
         );
         let values = resolve(PluginId::AiAgent, None, None);
+        assert_eq!(values["autoCompact"], Value::Bool(true));
         assert_eq!(values["globalKnowledgeGroup"], Value::Bool(true));
         assert_eq!(
             values["defaultAllowRules"],
