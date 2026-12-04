@@ -26,6 +26,12 @@
 
 ### Fixed
 
+- Automatic compaction stops trying once a fold has failed. A chat the model would not
+  summarise — a refused request, an empty answer — had the fold asked for again on every frame,
+  each failure repeating the same error. The chat now says once, in the transcript, that the
+  compaction failed and that it was left as it is, and automatic compaction stays off for it;
+  **Compact** still tries again by hand, and a chat opened or started afterwards compacts as
+  usual.
 - Panes split beside each other no longer make egui report two widgets with the same id: each
   divider now has its own id, including the dividers inside nested splits.
 - **Alt+key** in the terminal sends the Alt chord alone. The platform reports the key and the

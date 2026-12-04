@@ -233,6 +233,9 @@ const COMPACTING_LABEL: &str = "Compacting the chat…";
 const SUMMARISING_LABEL: &str = "Summarising the chat…";
 /// Said when there is nothing old enough to fold.
 const COMPACT_EMPTY: &str = "Nothing to compact yet: the chat is as short as it gets.";
+/// Said once, in the transcript, when a fold could not be written.
+const COMPACT_FAILED_NOTICE: &str = "Compaction failed and this chat was left as it is. \
+Automatic compaction stays off for it; Compact tries again by hand.";
 /// Narrowest the composer text area gets.
 const MIN_COMPOSER_WIDTH: f32 = 80.0;
 /// Gap between two entries of the transcript.
@@ -798,6 +801,12 @@ pub struct AiAgent {
     app_writes: Vec<(String, Value)>,
     /// A summary running on its own thread, with the history index it folds up to.
     summary: Option<SummaryJob>,
+    /// Whether that fold is the automatic one, which may not be asked for twice.
+    compact_auto: bool,
+    /// A fold that could not be written, so this chat is left alone until the user folds it
+    /// by hand. Automatic compaction would otherwise ask again on every frame, fail again and
+    /// say so again.
+    compact_failed: bool,
     /// A digest of the first prompt being written by the model.
     title_job: Option<TitleJob>,
     /// First prompt waiting for the main run to finish before its digest is asked for.
@@ -940,6 +949,8 @@ impl Default for AiAgent {
             refreshed: std::collections::BTreeSet::new(),
             app_writes: Vec::new(),
             summary: None,
+            compact_auto: false,
+            compact_failed: false,
             title_job: None,
             title_prompt: None,
             generated_title: None,
@@ -1203,6 +1214,7 @@ impl AiAgent {
         self.questions = QuestionWizard::default();
         self.editing = None;
         self.renaming = None;
+        self.compact_failed = false;
         self.queued.clear();
         self.parsed_sub.clear();
         // A pass belongs to the conversation that started it.
@@ -1257,6 +1269,7 @@ impl AiAgent {
         self.error = None;
         self.editing = None;
         self.renaming = None;
+        self.compact_failed = false;
         self.queued.clear();
         self.map_deep = None;
         self.map_pass_after_scan = false;
@@ -2502,6 +2515,9 @@ far as the task needs, then answer with what you would change, where, and why."
             || self.agent.blocked()
             || self.agent.needs_reply
             || !self.queued.is_empty()
+            // A fold that failed is not asked for again: the chat is left as it is and the
+            // user hears about it once.
+            || self.compact_failed
             || !settings
                 .get(SETTING_AUTO_COMPACT)
                 .and_then(Value::as_bool)
@@ -2524,7 +2540,13 @@ far as the task needs, then answer with what you would change, where, and why."
         let Some(cut) = self.agent.compact_split(COMPACT_KEEP_MESSAGES) else {
             return;
         };
+        self.compact_auto = true;
         self.start_summary(SummaryMode::Compact, cut, settings, host);
+        // A fold that never started — no provider to ask, say — would otherwise be asked
+        // for again on the next frame, with the same warning.
+        if self.summary.is_none() {
+            self.compact_failed = true;
+        }
     }
 
     /// Fold the older part of the chat into a summary because the user asked for it.
@@ -2545,6 +2567,7 @@ far as the task needs, then answer with what you would change, where, and why."
                 .push(Turn::Notice(COMPACT_EMPTY.to_owned()));
             return;
         };
+        self.compact_auto = false;
         self.start_summary(SummaryMode::Compact, cut, settings, host);
     }
 
@@ -2565,14 +2588,44 @@ far as the task needs, then answer with what you would change, where, and why."
         };
         let mode = *mode;
         let cut = *cut;
+        let automatic = self.compact_auto;
         self.summary = None;
+        self.compact_auto = false;
         match result {
-            Err(error) => self.report_error(error),
-            Ok(summary) if summary.is_empty() => {
-                self.report_error("The provider returned an empty summary.");
-            }
+            Err(error) => match mode {
+                // A fold that failed stops automatic compaction for this chat, and says so
+                // in the transcript once instead of on every frame it was retried.
+                SummaryMode::Compact => {
+                    self.compact_failed = true;
+                    if automatic {
+                        self.agent.turns.push(Turn::Notice(format!(
+                            "{COMPACT_FAILED_NOTICE}\n{error}"
+                        )));
+                    } else {
+                        self.report_error(error);
+                    }
+                }
+                _ => self.report_error(error),
+            },
+            Ok(summary) if summary.is_empty() => match mode {
+                SummaryMode::Compact => {
+                    self.compact_failed = true;
+                    if automatic {
+                        self.agent
+                            .turns
+                            .push(Turn::Notice(format!(
+                                "{COMPACT_FAILED_NOTICE}\nThe provider returned an empty \
+summary."
+                            )));
+                    } else {
+                        self.report_error("The provider returned an empty summary.");
+                    }
+                }
+                _ => self.report_error("The provider returned an empty summary."),
+            },
             Ok(summary) => {
                 if mode == SummaryMode::Compact {
+                    self.compact_failed = false;
                     self.agent.fold(cut, &summary);
                     self.agent
                         .turns
@@ -7690,6 +7743,65 @@ mod tests {
                 content.chars().count()
             );
         }
+    }
+
+    #[test]
+    fn a_fold_that_fails_is_asked_for_once_and_said_once() {
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        // The provider refuses every summary, so the room a fold needs never comes.
+        let (base_url, requests) =
+            answering_repeated("application/json", "{\"error\":\"refused\"}", MODELS, 3);
+        let (mut settings, mut plugin) = chat_over_its_window(&base_url, true);
+        let ctx = egui::Context::default();
+        for _ in 0..40 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let asked = requests
+            .try_iter()
+            .filter(|request| request.contains("Summarise the conversation above"))
+            .count();
+        assert_eq!(asked, 1, "the summariser was asked again after it failed");
+        let warnings = plugin
+            .agent
+            .turns
+            .iter()
+            .filter(|turn| matches!(turn, Turn::Notice(text) if text.starts_with(COMPACT_FAILED_NOTICE)))
+            .count();
+        assert_eq!(
+            warnings, 1,
+            "the warning is said once: {:?}",
+            plugin.agent.turns
+        );
+        assert!(
+            plugin.agent.compacted.is_empty(),
+            "a failed fold left a summary behind"
+        );
+        assert_eq!(plugin.agent.history.len(), 10, "the chat is left as it was");
+        assert!(plugin.summary.is_none(), "a fold is still running");
+    }
+
+    #[test]
+    fn compact_by_hand_still_tries_after_a_failed_fold() {
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, _requests) =
+            answering_repeated("application/json", "{\"error\":\"refused\"}", MODELS, 3);
+        let (mut settings, mut plugin) = chat_over_its_window(&base_url, true);
+        let ctx = egui::Context::default();
+        for _ in 0..20 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            if plugin.compact_failed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(plugin.compact_failed, "the automatic fold never failed");
+        plugin.run_command(COMPACT_COMMAND, &settings, "dev");
+        assert!(
+            plugin.summary.is_some(),
+            "Compact did nothing once the automatic fold had failed"
+        );
     }
 
     #[test]
