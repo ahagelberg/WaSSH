@@ -738,15 +738,29 @@ pub struct EmbedConfig {
     pub model: String,
 }
 
-/// One non-streaming completion, for summaries.
+/// The body of a one-shot completion: the streaming body, with the stream turned off and the
+/// streaming options taken out.
 ///
-/// Blocking: call it from a worker thread.
-pub fn complete_blocking(request: &CompletionRequest) -> Result<Completion, String> {
+/// `stream_options` belongs to a stream — an OpenAI-compatible provider rejects a one-shot
+/// request that carries it ("stream_options should be set along with stream = true"), which is
+/// what every summary and title request is.
+fn one_shot_body(request: &CompletionRequest) -> Value {
     let mut body = match request.protocol {
         Protocol::Openai => openai_body(request),
         Protocol::Anthropic => anthropic_body(request),
     };
     body["stream"] = Value::Bool(false);
+    if let Value::Object(fields) = &mut body {
+        fields.remove("stream_options");
+    }
+    body
+}
+
+/// One non-streaming completion, for summaries.
+///
+/// Blocking: call it from a worker thread.
+pub fn complete_blocking(request: &CompletionRequest) -> Result<Completion, String> {
+    let body = one_shot_body(request);
     let url = join_url(&request.base_url, chat_path(request.protocol));
     let mut http = agent().post(&url);
     for (name, value) in headers(request) {
@@ -970,6 +984,22 @@ mod tests {
         assert_eq!(body["messages"][3]["tool_call_id"], "c1");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn a_one_shot_request_carries_no_streaming_option() {
+        // A provider rejects `stream_options` without `stream: true`, and a summary is asked
+        // for with `stream: false`: the option has to go with the stream.
+        let body = one_shot_body(&request(Protocol::Openai));
+        assert_eq!(body["stream"], false);
+        assert!(
+            body.get("stream_options").is_none(),
+            "a one-shot request carried the streaming option: {body}"
+        );
+        // An Anthropic one-shot is the same body with the stream off.
+        let anthropic = one_shot_body(&request(Protocol::Anthropic));
+        assert_eq!(anthropic["stream"], false);
+        assert!(anthropic.get("stream_options").is_none(), "{anthropic}");
     }
 
     #[test]

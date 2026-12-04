@@ -26,6 +26,12 @@
 
 ### Fixed
 
+- Every one-shot request to an OpenAI-compatible provider is accepted again. Chat titles,
+  compaction summaries and the "let the model vet uncommon commands" check are asked for with
+  `stream: false`, but the request still carried `stream_options`, which a provider refuses
+  ("stream_options should be set along with stream = true") — so a chat was never named, and
+  compaction failed every time with a 400 while `Compact` looked broken. The streaming option
+  now goes with the stream.
 - A compaction the model refuses as too large is folded in smaller parts instead of failing.
   The part is asked for whole first; when the provider says the request is too big, it is halved
   and the summary of the first half is carried into the second, and that is repeated while the
