@@ -5387,21 +5387,35 @@ script normally stops after {} seconds of JavaScript.",
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(room);
+                            // The card measures its controls in a throwaway pass first; that
+                            // copy must not take the keyboard, or the field on screen never
+                            // gets it.
+                            let measuring = ui.is_sizing_pass();
                             // Read the key before the field: a focused single-line field
                             // takes Enter as its own submission, so reading it afterwards
                             // finds nothing.
-                            let submitted =
-                                ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            let submitted = !measuring
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
                             let response =
                                 password_input(ui, palette, &mut self.sudo, "sudo password");
                             // The card just appeared: the field takes the keyboard, so Enter
                             // sends the password instead of reaching the shell behind it.
-                            if self.sudo_focused.as_deref() != Some(command.as_str()) {
+                            if !measuring
+                                && self.sudo_focused.as_deref() != Some(command.as_str())
+                            {
                                 self.sudo_focused = Some(command.clone());
                                 response.request_focus();
                             }
-                            if submitted && (response.has_focus() || response.lost_focus()) {
+                            if !measuring
+                                && submitted
+                                && (response.has_focus() || response.lost_focus())
+                            {
                                 answers.sudo = Some(SudoAnswer::Run);
+                                // The field gives the keyboard up on Enter, so the key would
+                                // be left for the shell: it belongs to the card.
+                                ui.input_mut(|input| {
+                                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
                             }
                         },
                     );
@@ -5506,10 +5520,12 @@ script normally stops after {} seconds of JavaScript.",
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(room);
+                                // The measuring copy of the card must not take the keyboard.
+                                let measuring = ui.is_sizing_pass();
                                 // Read the key before the field: a focused single-line field
                                 // takes Enter as its own submission.
-                                let submitted =
-                                    ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                let submitted = !measuring
+                                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
                                 let response = password_input(
                                     ui,
                                     palette,
@@ -5518,13 +5534,22 @@ script normally stops after {} seconds of JavaScript.",
                                 );
                                 // The card just appeared: the field takes the keyboard, so
                                 // Enter sends the password instead of reaching the shell.
-                                if self.host_focused.as_deref() != Some(host.id.as_str()) {
+                                if !measuring
+                                    && self.host_focused.as_deref() != Some(host.id.as_str())
+                                {
                                     self.host_focused = Some(host.id.clone());
                                     response.request_focus();
                                 }
-                                if submitted && (response.has_focus() || response.lost_focus()) {
+                                if !measuring
+                                    && submitted
+                                    && (response.has_focus() || response.lost_focus())
+                                {
                                     answers.host_password =
                                         Some(self.host_password.clone());
+                                    // The key that answered belongs to the card, not the shell.
+                                    ui.input_mut(|input| {
+                                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                    });
                                 }
                             },
                         );
@@ -11775,13 +11800,24 @@ mod tests {
         });
         let mut settings = serde_json::Map::new();
         let ctx = egui::Context::default();
-        frame(&mut plugin, &mut settings, &ctx, Vec::new());
-        assert!(
-            ctx.text_edit_focused(),
-            "the password field did not take the keyboard, so Enter reaches the shell"
+        // Focus must stay on the field the user sees: a card is also drawn once in a
+        // throwaway measuring pass, and that copy must not keep the keyboard.
+        for _ in 0..3 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            assert!(
+                ctx.text_edit_focused(),
+                "the password field did not hold the keyboard, so Enter reaches the shell"
+            );
+        }
+        // What the user types lands in the field, so the card is the one holding the
+        // keyboard rather than a copy of the field that was only measured.
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Text("hunter2".to_owned())],
         );
-        plugin.sudo = "hunter2".to_owned();
-        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert_eq!(plugin.sudo, "hunter2", "the keyboard was not on the field");
         frame(
             &mut plugin,
             &mut settings,
@@ -11800,6 +11836,14 @@ mod tests {
             plugin.agent.sudo_prompt().is_some(),
             plugin.sudo_focused,
             plugin.error
+        );
+        // The key that submitted the card must not be left for the shell: the pane stops
+        // holding the keyboard as soon as the field answers, and whatever the frame still
+        // carries is what the host types into the terminal.
+        assert_eq!(
+            wassh_ui::collect_terminal_input(&ctx, false),
+            Vec::new(),
+            "the Enter that sent the password was forwarded to the shell"
         );
     }
 

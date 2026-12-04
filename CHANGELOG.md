@@ -28,6 +28,13 @@
 - **Alt+key** in the terminal sends the Alt chord alone. The platform reports the key and the
   character it typed, and both used to reach the shell, so programs like Emacs saw a plain
   letter followed by the Alt combination; the character is now folded into the chord.
+- A sudo or transport password card now takes the keyboard the moment it asks — the field is
+  focused for typing without a click, and the Enter that answers it goes to the card instead of
+  being typed into the shell behind it.
+- Text selected in a pane (the agent's transcript) copies with **Ctrl+C**, **Ctrl+Shift+C** and
+  **Ctrl+Insert**, and a copy chord no longer sends `^C` to the terminal behind it.
+- A drag-selection in the agent's transcript survives the selected text scrolling out of view,
+  instead of being dropped a moment into the drag.
 
 ## [2.0.22] - 2026-11-30
 
