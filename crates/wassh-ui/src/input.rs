@@ -23,6 +23,9 @@ pub enum TerminalInput {
 /// shortcut produces the same [`egui::Event::Paste`], and there the key belongs to the
 /// shell (`^V` is readline's "literal next").
 pub fn collect(ctx: &egui::Context, paste_pending: bool) -> Vec<TerminalInput> {
+    // A selected label (the agent's transcript, say) owns the copy chord: egui copies its
+    // text, and the shell must not also see `^C`.
+    let label_selected = label_text_selected(ctx);
     ctx.input(|input| {
         let mut out = Vec::new();
         let mut index = 0;
@@ -36,7 +39,9 @@ pub fn collect(ctx: &egui::Context, paste_pending: bool) -> Vec<TerminalInput> {
                 // egui turns the platform's Ctrl+C / Ctrl+X / Ctrl+V into clipboard
                 // events before the terminal sees them. Put the control codes back: a
                 // shell needs `^C` to interrupt, and `^X` / `^V` are its own bindings.
-                egui::Event::Copy => out.push(TerminalInput::Key(ctrl_char('c'))),
+                egui::Event::Copy if !label_selected => {
+                    out.push(TerminalInput::Key(ctrl_char('c')))
+                }
                 egui::Event::Cut => out.push(TerminalInput::Key(ctrl_char('x'))),
                 egui::Event::Paste(text) => {
                     if paste_pending {
@@ -78,6 +83,30 @@ pub fn collect(ctx: &egui::Context, paste_pending: bool) -> Vec<TerminalInput> {
         }
         out
     })
+}
+
+/// Whether a label somewhere in the window holds a text selection.
+///
+/// egui selects label text itself and copies it when the frame carries a copy event, so a
+/// pane that showed selectable text (the agent's transcript) answers that chord before the
+/// terminal gets it.
+pub fn label_text_selected(ctx: &egui::Context) -> bool {
+    ctx.plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .has_selection()
+}
+
+/// Copy the text a label holds a selection over, as its own copy chord does.
+///
+/// Returns false when no label holds a selection, so the caller can fall back to the
+/// terminal's.
+pub fn copy_label_selection(ctx: &egui::Context) -> bool {
+    if !label_text_selected(ctx) {
+        return false;
+    }
+    // egui copies a label's selection when the frame carries a copy event.
+    ctx.input_mut(|input| input.events.push(egui::Event::Copy));
+    true
 }
 
 fn ctrl_modifier(modifiers: egui::Modifiers) -> bool {
@@ -266,6 +295,61 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         collected
+    }
+
+    #[test]
+    fn a_selected_label_owns_the_copy_chord() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 200.0));
+        let row = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(200.0, 20.0));
+        let press = |x: f32, pressed: bool| egui::Event::PointerButton {
+            pos: egui::pos2(x, 28.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(input(events), |ui| {
+                ui.put(row, egui::Label::new("select this text"));
+            });
+            output.drop_without_applying_deltas();
+        };
+        frame(Vec::new());
+        frame(vec![egui::Event::PointerMoved(egui::pos2(25.0, 28.0)), press(25.0, true)]);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(180.0, 28.0))]);
+        frame(vec![press(180.0, false)]);
+        assert!(label_text_selected(&ctx), "the drag selected the label");
+
+        // With text selected, Ctrl+C belongs to the label: egui copies it, and the shell
+        // must not be handed a `^C` for the same press.
+        let mut collected = Vec::new();
+        let mut claimed = false;
+        let mut output = ctx.run_ui(input(vec![egui::Event::Copy]), |ui| {
+            ui.put(row, egui::Label::new("select this text"));
+            claimed = copy_label_selection(ui.ctx());
+            collected = collect(ui.ctx(), false);
+        });
+        let copied = output.platform_output.commands.iter().find_map(|command| {
+            match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }
+        });
+        output.drop_without_applying_deltas();
+        assert!(
+            collected.is_empty(),
+            "the copy was forwarded to the shell as ^C: {collected:?}"
+        );
+        // The chords `Ctrl+Shift+C` and `Ctrl+Insert` copy the same text: they ask egui for
+        // the copy the label knows how to make.
+        assert!(claimed, "no label selection claimed the copy chord");
+        let copied = copied.expect("the label's selection was not copied");
+        assert!(copied.contains("select"), "copied the wrong text: {copied:?}");
     }
 
     #[test]

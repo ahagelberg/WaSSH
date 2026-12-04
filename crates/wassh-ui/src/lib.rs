@@ -19,7 +19,9 @@ pub mod widgets;
 pub use dock::{
     DockAction, DockContent, DockDrag, DockTarget, apply_drop, dock_layout, drop_target,
 };
-pub use input::{TerminalInput, collect as collect_terminal_input};
+pub use input::{
+    TerminalInput, collect as collect_terminal_input, copy_label_selection, label_text_selected,
+};
 pub use plugin_toolbar::{ToolbarButton, plugin_toolbar};
 pub use sidebar::{SidebarAction, SidebarState, sidebar};
 pub use style::apply_visuals;

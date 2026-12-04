@@ -2014,6 +2014,14 @@ impl Shell {
         }
     }
 
+    /// Copy what the user selected: the text of a label (a pane's transcript, say) when one
+    /// holds a selection, else the terminal's.
+    fn copy_selected_text(&mut self, ctx: &egui::Context) {
+        if !wassh_ui::copy_label_selection(ctx) {
+            self.copy_selection(ctx);
+        }
+    }
+
     /// Copy the terminal's selection to the system clipboard.
     fn copy_selection(&mut self, ctx: &egui::Context) {
         let text = self
@@ -2099,7 +2107,7 @@ impl Shell {
             self.dialogs.palette = Some(PaletteState::new());
         }
         if copy {
-            self.copy_selection(ctx);
+            self.copy_selected_text(ctx);
         }
         if paste {
             self.paste_clipboard(ctx);
