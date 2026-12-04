@@ -19,6 +19,11 @@
   that do. The chat is told to delegate only work that needs several tool rounds, so a single
   read or diff is still done directly.
 
+### Fixed
+
+- Panes split beside each other no longer make egui report two widgets with the same id: each
+  divider now has its own id, including the dividers inside nested splits.
+
 ## [2.0.22] - 2026-11-30
 
 ### Added

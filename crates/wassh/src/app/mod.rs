@@ -6447,6 +6447,26 @@ mod tests {
     }
 
     #[test]
+    fn every_plugin_pane_draws_without_reusing_a_widget_id() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        shell.open_local();
+        for id in PluginId::ALL {
+            shell.sessions[0].open_plugin(id);
+        }
+        let ctx = egui::Context::default();
+        let mut warnings = Vec::new();
+        for _ in 0..3 {
+            let rows = shell_rows(&mut shell, &ctx, Vec::new());
+            warnings.extend(
+                rows.into_iter()
+                    .filter(|(_, _, text)| text.contains('\u{1F525}'))
+                    .map(|(_, _, text)| text),
+            );
+        }
+        assert!(warnings.is_empty(), "egui complained: {warnings:?}");
+    }
+
+    #[test]
     fn a_drag_whose_release_was_missed_still_lands_where_it_was_shown() {
         let mut shell = Shell::new_with(Some(scratch_config()), false);
         shell.open_local();

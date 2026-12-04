@@ -382,7 +382,7 @@ pub fn dock_layout(
             drag,
             panes: &mut panes,
         };
-        draw_node(&mut child, &mut pen, &mut node, pane_rect);
+        draw_node(&mut child, &mut pen, &mut node, pane_rect, &mut Vec::new());
 
         if let Some(new_extent) = edge_splitter(ui, palette, edge, splitter_rect, extent, available)
         {
@@ -419,7 +419,7 @@ pub fn dock_layout(
             drag,
             panes: &mut panes,
         };
-        draw_node(ui, &mut pen, &mut node, rect);
+        draw_node(ui, &mut pen, &mut node, rect, &mut Vec::new());
         layout.overlay = Some(node);
     }
 
@@ -626,7 +626,16 @@ struct Pen<'a> {
 }
 
 /// Draw one node of a dock tree into `rect`.
-fn draw_node(ui: &mut Ui, pen: &mut Pen<'_>, node: &mut LayoutNode, rect: Rect) {
+///
+/// `path` is the node's position in the tree (0 for a split's first child, 1 for its
+/// second), which gives every splitter a stable id even when nested splits share a corner.
+fn draw_node(
+    ui: &mut Ui,
+    pen: &mut Pen<'_>,
+    node: &mut LayoutNode,
+    rect: Rect,
+    path: &mut Vec<usize>,
+) {
     match node {
         LayoutNode::Leaf { plugin_id } => {
             draw_pane(ui, pen, plugin_id, rect);
@@ -641,7 +650,9 @@ fn draw_node(ui: &mut Ui, pen: &mut Pen<'_>, node: &mut LayoutNode, rect: Rect) 
             let total = if vertical { rect.width() } else { rect.height() };
             if total <= SPLITTER_SIZE_PX + 2.0 * MIN_PANE_PX {
                 // Too tight to split: draw the first pane only.
-                draw_node(ui, pen, a, rect);
+                path.push(0);
+                draw_node(ui, pen, a, rect, path);
+                path.pop();
                 return;
             }
             let first = (total * *ratio - SPLITTER_SIZE_PX / 2.0).clamp(MIN_PANE_PX, total);
@@ -670,10 +681,14 @@ fn draw_node(ui: &mut Ui, pen: &mut Pen<'_>, node: &mut LayoutNode, rect: Rect) 
                     ),
                 )
             };
-            draw_node(ui, pen, a, a_rect);
-            draw_node(ui, pen, b, b_rect);
+            path.push(0);
+            draw_node(ui, pen, a, a_rect, path);
+            path.pop();
+            path.push(1);
+            draw_node(ui, pen, b, b_rect, path);
+            path.pop();
 
-            let id = egui::Id::unique(("wassh-dock-inner-splitter", rect.left().to_bits(), rect.top().to_bits()));
+            let id = ui.make_persistent_id(("wassh-dock-inner-splitter", &path[..]));
             let response = ui.interact(splitter_rect, id, Sense::click_and_drag());
             if response.hovered() || response.dragged() {
                 ui.ctx().set_cursor_icon(if vertical {
@@ -1224,59 +1239,6 @@ mod tests {
             }
             other => panic!("expected a stacked split, got {other:?}"),
         }
-    }
-
-    /// A pane whose body holds a scroll area, the way the real ones do.
-    struct ScrollPane;
-
-    impl DockContent for ScrollPane {
-        fn terminal(&mut self, _ui: &mut Ui) {}
-
-        fn pane(&mut self, ui: &mut Ui, _plugin_id: &str) {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label("body");
-            });
-        }
-
-        fn pane_title(&self, _plugin_id: &str) -> String {
-            "Pane".to_owned()
-        }
-    }
-
-    #[test]
-    fn two_panes_do_not_share_widget_ids() {
-        let mut layout = TabPluginLayout::default();
-        layout.dock_on_edge("sftp", DockEdge::Right, None);
-        layout.split_leaf("sftp", LeafZone::Bottom, "monitor");
-        let palette = Palette::dark();
-        let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
-        let mut drag = None;
-        let mut content = ScrollPane;
-        let mut clashes = Vec::new();
-        // egui reports a clashing id in the pass that uses it twice, and paints the report
-        // into the debug layer of that pass.
-        for _ in 0..2 {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                dock_layout(ui, &palette, &mut layout, &mut content, &mut drag);
-            });
-            for clipped in std::mem::take(&mut output.shapes) {
-                if let egui::Shape::Text(text) = clipped.shape
-                    && text.galley.text().contains('\u{1F525}')
-                {
-                    clashes.push(text.galley.text().to_owned());
-                }
-            }
-            output.drop_without_applying_deltas();
-        }
-        assert!(
-            clashes.is_empty(),
-            "two panes reused the same widget ids: {clashes:?}"
-        );
     }
 
     /// A primary-button event at the frame's centre.
