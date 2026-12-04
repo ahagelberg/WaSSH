@@ -26,11 +26,14 @@
 
 ### Fixed
 
-- A compaction the model refuses is folded in two steps instead of failing. The part is asked
-  for whole first; when the provider refuses it — the chat is larger than the model really
-  takes, its window is set higher here than it is — the first half is summarised, that summary
-  is carried into the second half, and the two together are the compacted chat. A fold no split
-  can fix still stops after that second attempt and says so once, as before.
+- A compaction the model refuses as too large is folded in smaller parts instead of failing.
+  The part is asked for whole first; when the provider says the request is too big, it is halved
+  and the summary of the first half is carried into the second, and that is repeated while the
+  provider still refuses — so a window set several times higher here than the model really takes
+  still ends with a compacted chat. A refusal that is not about size (a bad key, a dead endpoint)
+  is reported at once rather than multiplied, and a fold that gives up says how many parts it was
+  asked for. A rejected summary request also shows the provider's own reason now, which it used
+  to drop and report as a bare status code.
 - A sudo password card left up while the user was elsewhere works when they come back. The
   card's field took the keyboard only on the frame it first appeared and was never pulled back
   afterwards, so after the window lost and regained focus — or after a refused password brought

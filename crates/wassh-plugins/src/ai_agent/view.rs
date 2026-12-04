@@ -90,8 +90,10 @@ const SUMMARY_CONTEXT_LABEL_CHARS: usize = 128;
 /// One split is the two-step fold: the first half is summarised, that summary goes in front
 /// of the second half, and the answer covers both. A provider that refuses the whole part —
 /// the chat is bigger than its real context, its window is set too high here — then still
-/// finishes the fold instead of leaving the chat uncompacted.
-const SUMMARY_SPLIT_DEPTH: u8 = 1;
+/// finishes the fold instead of leaving the chat uncompacted. The depth is large because the
+/// window this pane was told is sometimes several times the model's own; halving stops at
+/// [`SUMMARY_SPLIT_MIN_CHARS`] and at any refusal that is not about size.
+const SUMMARY_SPLIT_DEPTH: u8 = 8;
 /// Smallest part worth asking about: below this a split only multiplies requests.
 const SUMMARY_SPLIT_MIN_CHARS: usize = 1_000;
 /// Messages that stay when the conversation is compacted.
@@ -1109,12 +1111,33 @@ fn split_in_half(text: &str) -> Option<(&str, &str)> {
     Some((&text[..index], &text[index..]))
 }
 
-/// Fold `text` into `summary` (empty for the first part), in two steps when it is refused.
+/// Whether a refusal is one a smaller request could pass.
 ///
-/// A refusal is answered by summarising the first half, then handing that summary to the
+/// Only a request the provider found too big is worth halving: an endpoint that is down, a
+/// key that is wrong or a malformed request fails however small it is, and asking it in
+/// pieces would only multiply the same error.
+fn refusal_is_size(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    [
+        "context",
+        "too long",
+        "too large",
+        "length",
+        "exceed",
+        "maximum",
+        "413",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
+/// Fold `text` into `summary` (empty for the first part), in two steps when it is too big.
+///
+/// A size refusal is answered by summarising the first half, then handing that summary to the
 /// second half, so the answer covers the whole part however small the model's real window is.
-/// `splits` bounds the halving, so a failure no split can fix — a refused key, a dead
-/// endpoint — is reported instead of asked about again and again.
+/// `splits` and [`SUMMARY_SPLIT_MIN_CHARS`] bound the halving, so a failure no split can fix
+/// is reported instead of asked about again and again. `asked` counts the requests, so a
+/// failure can say how many parts were tried.
 fn fold_summary(
     provider: &ProviderConfig,
     key: &str,
@@ -1122,15 +1145,20 @@ fn fold_summary(
     summary: String,
     text: &str,
     splits: u8,
+    asked: &mut usize,
 ) -> Result<String, String> {
+    *asked += 1;
     match ask_summary(provider, key, model, &summary, text) {
         Ok(done) => Ok(done),
         Err(error) => {
-            let Some((first, second)) = (splits > 0).then(|| split_in_half(text)).flatten() else {
+            let smaller = (splits > 0 && refusal_is_size(&error))
+                .then(|| split_in_half(text))
+                .flatten();
+            let Some((first, second)) = smaller else {
                 return Err(error);
             };
-            let summary = fold_summary(provider, key, model, summary, first, splits - 1)?;
-            fold_summary(provider, key, model, summary, second, splits - 1)
+            let summary = fold_summary(provider, key, model, summary, first, splits - 1, asked)?;
+            fold_summary(provider, key, model, summary, second, splits - 1, asked)
         }
     }
 }
@@ -2544,6 +2572,7 @@ this chat."
                     })
                     .and_then(|chunk_chars| {
                         let mut summary = String::new();
+                        let mut asked = 0usize;
                         for chunk in summary_chunks(&transcript, chunk_chars) {
                             summary = fold_summary(
                                 &provider,
@@ -2552,7 +2581,17 @@ this chat."
                                 summary,
                                 chunk,
                                 SUMMARY_SPLIT_DEPTH,
-                            )?;
+                                &mut asked,
+                            )
+                            .map_err(|error| {
+                                // Say the fold was tried in smaller parts, so a refusal the
+                                // user sees is not mistaken for a single oversized request.
+                                if asked > 1 {
+                                    format!("{error} (asked for in {asked} parts)")
+                                } else {
+                                    error
+                                }
+                            })?;
                         }
                         Ok(summary)
                     })
@@ -7483,10 +7522,11 @@ mod tests {
     }
 
     /// A provider stand-in that answers a chat call only while it fits `limit` bytes and
-    /// refuses the larger ones with an error body — a model whose real window is smaller
-    /// than the settings say it is.
+    /// refuses the larger ones with `refusal` and a 400, as a model whose real window is
+    /// smaller than the settings say it is.
     fn answering_below(
         limit: usize,
+        refusal: &str,
         body: &'static str,
         models: &'static str,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
@@ -7494,6 +7534,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().expect("the bound address").port();
         let (sender, requests) = std::sync::mpsc::channel();
+        let refusal = refusal.to_owned();
         std::thread::spawn(move || {
             let mut chat_calls = 0;
             for stream in listener.incoming() {
@@ -7511,7 +7552,7 @@ mod tests {
                 } else if request.len() <= limit {
                     http_response("application/json", body)
                 } else {
-                    http_response("application/json", "{\"error\":{\"message\":\"too long\"}}")
+                    http_error_response(400, &refusal)
                 };
                 let _ = stream.write_all(reply.as_bytes());
                 if !path.contains("models") {
@@ -7524,6 +7565,16 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), requests)
+    }
+
+    /// One readable HTTP refusal: the status and the provider's message.
+    fn http_error_response(status: u16, message: &str) -> String {
+        let body = format!("{{\"error\":{{\"message\":\"{message}\"}}}}");
+        format!(
+            "HTTP/1.1 {status} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     /// One readable HTTP response: the body is measured, so the peer needs no chunking.
@@ -7894,7 +7945,12 @@ mod tests {
         // The provider refuses a request of more than 5 kB, which the whole part is and each
         // half is not: the fold has to do it in two steps to finish.
         const LIMIT: usize = 5_000;
-        let (base_url, requests) = answering_below(LIMIT, SUMMARY, MODELS);
+        let (base_url, requests) = answering_below(
+            LIMIT,
+            "the input length exceeds the context length",
+            SUMMARY,
+            MODELS,
+        );
         let provider = ProviderConfig {
             id: "local".to_owned(),
             name: "Local".to_owned(),
@@ -7903,6 +7959,7 @@ mod tests {
             ..ProviderConfig::default()
         };
         let text = "detail ".repeat(900);
+        let mut asked = 0;
         let summary = fold_summary(
             &provider,
             "",
@@ -7910,26 +7967,62 @@ mod tests {
             String::new(),
             &text,
             SUMMARY_SPLIT_DEPTH,
+            &mut asked,
         )
         .expect("the refused part was not split");
         assert_eq!(summary, "Goal: ship the daemon");
 
-        let asked: Vec<String> = requests.try_iter().collect();
+        let sent: Vec<String> = requests.try_iter().collect();
         assert_eq!(
-            asked.len(),
+            sent.len(),
             3,
             "the part, then its two halves: {} requests",
-            asked.len()
+            sent.len()
         );
         assert!(
-            !asked[0].contains("Previous summary"),
+            !sent[0].contains("Previous summary"),
             "the whole part is asked first"
         );
-        let carried = asked
+        let carried = sent
             .iter()
             .filter(|request| request.contains("Previous summary"))
             .count();
         assert_eq!(carried, 1, "the second step did not carry the first summary");
+    }
+
+    #[test]
+    fn a_refusal_that_is_not_about_size_is_not_split() {
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        // A refused key or a broken endpoint would fail however small the request is, so the
+        // fold reports it instead of multiplying it.
+        let (base_url, requests) = answering_below(
+            0,
+            "invalid api key",
+            "{\"choices\":[]}",
+            MODELS,
+        );
+        let provider = ProviderConfig {
+            id: "local".to_owned(),
+            name: "Local".to_owned(),
+            base_url,
+            models: vec!["test-model".to_owned()],
+            ..ProviderConfig::default()
+        };
+        let text = "detail ".repeat(900);
+        let mut asked = 0;
+        let error = fold_summary(
+            &provider,
+            "",
+            "test-model",
+            String::new(),
+            &text,
+            SUMMARY_SPLIT_DEPTH,
+            &mut asked,
+        )
+        .expect_err("a refused key was folded anyway");
+        assert!(error.contains("invalid api key"), "{error}");
+        assert_eq!(asked, 1, "a failure no split fixes was asked about twice");
+        assert_eq!(requests.try_iter().count(), 1);
     }
 
     #[test]
@@ -7950,10 +8043,16 @@ mod tests {
 
     #[test]
     fn a_fold_that_fails_is_asked_for_once_and_said_once() {
+        const SUMMARY: &str = "{\"choices\":[{\"message\":{\"content\":\"Goal: ship it\"}}]}";
         const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
-        // The provider refuses every summary, so the room a fold needs never comes.
-        let (base_url, requests) =
-            answering_repeated("application/json", "{\"error\":\"refused\"}", MODELS, 6);
+        // The provider refuses every summary as too long, which is what the two-step fold
+        // answers with a smaller part; it is refused too, and the chat is left alone.
+        let (base_url, requests) = answering_below(
+            0,
+            "the input length exceeds the context length",
+            SUMMARY,
+            MODELS,
+        );
         let (mut settings, mut plugin) = chat_over_its_window(&base_url, true);
         let ctx = egui::Context::default();
         for _ in 0..40 {
@@ -7961,13 +8060,30 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
-        let asked = requests
+        let mut asked: Vec<String> = requests
             .try_iter()
             .filter(|request| request.contains("Summarise the conversation above"))
-            .count();
-        // The part, then its first half before the fold gives up: one attempt, not a frame
-        // by frame retry.
-        assert_eq!(asked, 2, "the summariser was asked again after it failed");
+            .collect();
+        assert!(
+            asked.len() > 1,
+            "the fold gave up without asking for a smaller part"
+        );
+        let after_failure = asked.len();
+        // Frames keep coming; a fold that has already failed is not asked for again.
+        for _ in 0..20 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asked.extend(
+            requests
+                .try_iter()
+                .filter(|request| request.contains("Summarise the conversation above")),
+        );
+        assert_eq!(
+            asked.len(),
+            after_failure,
+            "the summariser was asked again after it failed"
+        );
         let warnings = plugin
             .agent
             .turns
@@ -7977,6 +8093,16 @@ mod tests {
         assert_eq!(
             warnings, 1,
             "the warning is said once: {:?}",
+            plugin.agent.turns
+        );
+        // The notice says the fold was tried in parts, so the refusal is not mistaken for a
+        // single oversized request.
+        assert!(
+            plugin.agent.turns.iter().any(|turn| matches!(
+                turn,
+                Turn::Notice(text) if text.contains("asked for in") && text.contains("parts")
+            )),
+            "the warning does not say it was tried in smaller parts: {:?}",
             plugin.agent.turns
         );
         assert!(
@@ -7990,8 +8116,12 @@ mod tests {
     #[test]
     fn compact_by_hand_still_tries_after_a_failed_fold() {
         const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
-        let (base_url, _requests) =
-            answering_repeated("application/json", "{\"error\":\"refused\"}", MODELS, 3);
+        let (base_url, _requests) = answering_repeated(
+            "application/json",
+            "{\"error\":{\"message\":\"the input length exceeds the context length\"}}",
+            MODELS,
+            6,
+        );
         let (mut settings, mut plugin) = chat_over_its_window(&base_url, true);
         let ctx = egui::Context::default();
         for _ in 0..20 {

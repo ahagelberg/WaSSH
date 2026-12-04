@@ -748,15 +748,21 @@ pub fn complete_blocking(request: &CompletionRequest) -> Result<Completion, Stri
     };
     body["stream"] = Value::Bool(false);
     let url = join_url(&request.base_url, chat_path(request.protocol));
-    let mut http = ureq::post(&url);
+    let mut http = agent().post(&url);
     for (name, value) in headers(request) {
         http = http.header(&name, &value);
     }
     let response = http.send_json(&body).map_err(describe_error)?;
+    // A refusal carries the provider's own reason — a summary that was too large says so
+    // only there — so it is read like any other answer.
+    let status = response.status().as_u16();
     let text = response
         .into_body()
         .read_to_string()
         .map_err(|error| format!("reading the reply: {error}"))?;
+    if !(200..300).contains(&status) {
+        return Err(failure(status, &text));
+    }
     let json: Value =
         serde_json::from_str(&text).map_err(|error| shorten(format!("unexpected reply: {error}")))?;
     match request.protocol {
