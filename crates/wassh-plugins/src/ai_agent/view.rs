@@ -9827,7 +9827,7 @@ mod tests {
         // at the top and its own bubble has scrolled away.
         assert_eq!(
             rows.iter()
-                .filter(|(_, text)| text == "first question")
+                .filter(|(y, text)| *y >= 0.0 && text == "first question")
                 .count(),
             1,
             "the title names the chat by its prompt: {rows:?}"
@@ -11752,6 +11752,115 @@ mod tests {
         assert!(
             provider.1 < send.1,
             "Send stays to the right of the dropdowns: {provider:?} vs {send:?}"
+        );
+    }
+
+    #[test]
+    fn a_selection_outlives_the_text_scrolled_out_of_view() {
+        /// Lines that fill the transcript, so it is scrolled to its newest text.
+        const FILLER: usize = 60;
+        /// Lines that arrive after the selection, pushing it out of view.
+        const EXTRA: usize = 20;
+
+        let mut plugin = AiAgent::default();
+        plugin.view = ChatView::Chat;
+        let lines = |count: usize, label: &str| {
+            (1..=count)
+                .map(|line| format!("{label} {line} of the reply"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        plugin.agent.turns.push(Turn::Assistant {
+            text: lines(FILLER, "line"),
+            stopped: false,
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        let mut rows = Vec::new();
+        for _ in 0..3 {
+            rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        let at = |rows: &[(i32, i32, String)], want: &str| {
+            let (y, x, _) = rows
+                .iter()
+                .find(|(_, _, text)| text == want)
+                .cloned()
+                .unwrap_or_else(|| panic!("{want:?} is not on screen: {rows:?}"));
+            egui::pos2(x as f32 + 5.0, y as f32 + 5.0)
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        // From the first character of the top line to past the end of the bottom one, so
+        // the whole of both lines is selected.
+        let from = at(&rows, "line 50 of the reply") - egui::vec2(5.0, 0.0);
+        let to = at(&rows, "line 58 of the reply") + egui::vec2(200.0, 0.0);
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), press(from, true)],
+        );
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::PointerMoved(to)],
+        );
+        frame(&mut plugin, &mut settings, &ctx, vec![press(to, false)]);
+        let has_selection = || {
+            ctx.plugin::<egui::text_selection::LabelSelectionState>()
+                .lock()
+                .has_selection()
+        };
+        assert!(has_selection(), "the drag selected no text");
+
+        // A reply that arrives scrolls the transcript; the text the selection starts on
+        // leaves the view, and the selection must survive it or it cannot be copied.
+        plugin.agent.turns.push(Turn::Assistant {
+            text: lines(EXTRA, "extra"),
+            stopped: false,
+        });
+        let mut rows = Vec::new();
+        for _ in 0..3 {
+            rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        assert!(
+            rows.iter().any(|(_, _, text)| text.starts_with("extra ")),
+            "the transcript did not scroll to the new text: {rows:?}"
+        );
+        let start = rows
+            .iter()
+            .find(|(_, _, text)| text == "line 50 of the reply")
+            .map(|(y, _, _)| *y)
+            .unwrap_or(i32::MIN);
+        assert!(
+            start < 0,
+            "the selected text did not scroll out of view: {start}"
+        );
+        assert!(has_selection(), "scrolling dropped the selection");
+
+        // And what it covers is what the copy chord puts on the clipboard.
+        let (_, commands) = frame_commands(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Copy],
+            WIDE_PANE,
+        );
+        let copied = commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("nothing was copied: {commands:?}"));
+        assert!(
+            copied.contains("line 50 of the reply") && copied.contains("line 57 of the reply"),
+            "the copy lost the text the user selected: {copied:?}"
         );
     }
 

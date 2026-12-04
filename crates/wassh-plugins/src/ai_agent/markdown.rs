@@ -299,6 +299,23 @@ fn heading_size(level: usize) -> f32 {
     HEADING_SIZES[level.saturating_sub(1).min(HEADING_SIZES.len() - 1)]
 }
 
+/// Draw `label` so its text stays part of a text selection while it is scrolled out of view.
+///
+/// egui's `Label` only offers its text to the selection while the text is on screen, and a
+/// selection with an end that went out of view is dropped. Registering the text anyway keeps
+/// a drag-selection alive; the paint it makes is clipped away as usual.
+fn selectable(ui: &mut Ui, label: egui::Label) {
+    let (pos, galley, response) = label.layout_in_ui(ui);
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui,
+        &response,
+        pos,
+        galley,
+        ui.style().visuals.text_color(),
+        egui::Stroke::NONE,
+    );
+}
+
 fn render_list_item(
     ui: &mut Ui,
     marker: String,
@@ -320,7 +337,7 @@ fn render_list_item(
             .halign(egui::Align::Max),
         );
         let job = laid.job(version, index, ink, || inline_job(item, ink, BODY_TEXT_SIZE));
-        ui.add(egui::Label::new(job).wrap());
+        selectable(ui, egui::Label::new(job).wrap());
     });
 }
 
@@ -400,7 +417,7 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block], version: u64, laid: &mut La
             }
             Block::Paragraph(line) => {
                 let job = laid.job(version, index, ink, || inline_job(line, ink, BODY_TEXT_SIZE));
-                ui.add(egui::Label::new(job).wrap());
+                selectable(ui, egui::Label::new(job).wrap());
                 ui.add_space(PARAGRAPH_SPACE);
             }
             Block::Bullet(item) => {
@@ -427,7 +444,7 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block], version: u64, laid: &mut La
                     );
                     let job =
                         laid.job(version, index, ink, || inline_job(line, ink, BODY_TEXT_SIZE));
-                    ui.add(egui::Label::new(job).wrap());
+                    selectable(ui, egui::Label::new(job).wrap());
                 });
                 ui.add_space(PARAGRAPH_SPACE);
             }
@@ -440,7 +457,7 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block], version: u64, laid: &mut La
                     .inner_margin(egui::Margin::symmetric(6, 4))
                     .show(ui, |ui| {
                         let job = laid.job(version, index, ink, || code_job(lines, ink));
-                        ui.add(egui::Label::new(job));
+                        selectable(ui, egui::Label::new(job));
                     });
                 ui.add_space(PARAGRAPH_SPACE);
             }
