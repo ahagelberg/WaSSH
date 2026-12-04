@@ -4,6 +4,8 @@
 
 ### Added
 
+- A group's right-click menu offers **Add host…**, which opens the new-host dialog with the host
+  already filed into that group.
 - A **Screens** panel lists the GNU Screen sessions on the session's host as cards, with each
   session's name (or its process id when it has none), when it started (shown year-first, not in
   the host's order) and whether anyone is attached — the card's button reads Attach, and turns

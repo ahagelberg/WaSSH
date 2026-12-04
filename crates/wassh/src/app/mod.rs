@@ -1725,6 +1725,17 @@ impl Shell {
             .push(ToastKind::Info, format!("Duplicated as “{name}”."));
     }
 
+    /// Open the "new host" dialog, filing the host into `group` when one is named.
+    fn new_host_dialog(&mut self, group: Option<String>) {
+        let mut draft = HostProfile {
+            id: format!("host-{}", self.next_id),
+            group_id: group,
+            ..HostProfile::default()
+        };
+        draft.connection = draft.connection.normalized();
+        self.dialogs.host = Some(self.host_state(draft, true));
+    }
+
     fn save_host(&mut self, mut host: HostProfile) {
         // A plugin password belongs in the vault, never in `hosts.json`.
         strip_plugin_secrets(&mut host.plugin_settings);
@@ -1792,14 +1803,7 @@ impl Shell {
     fn handle_command(&mut self, command: Command) {
         match command {
             Command::NewLocalTab => self.open_local(),
-            Command::NewHost => {
-                let mut draft = HostProfile {
-                    id: format!("host-{}", self.next_id),
-                    ..HostProfile::default()
-                };
-                draft.connection = draft.connection.normalized();
-                self.dialogs.host = Some(self.host_state(draft, true));
-            }
+            Command::NewHost => self.new_host_dialog(None),
             Command::EditHost => {
                 // The dialog edits the live session: its Save must not touch the saved
                 // host or the host's other tabs.
@@ -2880,6 +2884,8 @@ impl Shell {
                 self.menu.open_at(
                     Pos2::new(x as f32, y as f32),
                     vec![
+                        MenuItem::new("Add host…"),
+                        MenuItem::separator(),
                         MenuItem::new("Edit group…"),
                         MenuItem::separator(),
                         MenuItem::danger("Delete group"),
@@ -3363,12 +3369,13 @@ impl Shell {
         if let Some(id) = target.strip_prefix("group:") {
             let id = id.to_owned();
             match index {
-                0 => {
+                0 => self.new_host_dialog(Some(id)),
+                2 => {
                     if let Some(group) = self.hosts.groups.iter().find(|group| group.id == id) {
                         self.dialogs.group_edit = Some(GroupEditState::new(group));
                     }
                 }
-                2 => {
+                4 => {
                     self.hosts.groups.retain(|group| group.id != id);
                     for host in &mut self.hosts.hosts {
                         if host.group_id.as_deref() == Some(id.as_str()) {
@@ -6251,6 +6258,99 @@ mod tests {
             shell.hosts.groups.iter().any(|group| group.name == "Ops"),
             "the group was not added: {:?}",
             shell.hosts.groups
+        );
+    }
+
+    /// A shell holding one group, with the group's context menu open at a known point.
+    fn group_menu(anchor: egui::Pos2) -> Shell {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        shell.hosts.groups.push(wassh_core::HostGroup {
+            id: "g1".to_owned(),
+            name: "Ops".to_owned(),
+            color: None,
+            collapsed: false,
+        });
+        shell.handle_sidebar_action(wassh_ui::SidebarAction::GroupContext(
+            "g1".to_owned(),
+            (anchor.x as i32, anchor.y as i32),
+        ));
+        shell
+    }
+
+    /// Click the row labelled `label` in `shell`'s open context menu.
+    fn click_menu_row(shell: &mut Shell, label: &str) {
+        /// Room kept to the right of a row's label, inside the row.
+        const INSIDE_ROW_X: f32 = 20.0;
+        /// Half a menu row's text height, from the label's top-left.
+        const INSIDE_ROW_Y: f32 = 7.0;
+
+        let ctx = egui::Context::default();
+        // A menu's area is only painted from its second frame, so the rows are read there.
+        shell_rows(shell, &ctx, Vec::new());
+        let rows = shell_rows(shell, &ctx, Vec::new());
+        let (y, x, _) = rows
+            .iter()
+            .find(|(_, _, text)| text == label)
+            .cloned()
+            .unwrap_or_else(|| panic!("the menu has no {label:?} row: {rows:?}"));
+        let at = egui::pos2(x as f32 + INSIDE_ROW_X, y as f32 + INSIDE_ROW_Y);
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        shell_rows(
+            shell,
+            &ctx,
+            vec![egui::Event::PointerMoved(at), press(true), press(false)],
+        );
+    }
+
+    #[test]
+    fn a_groups_menu_adds_a_host_that_starts_in_that_group() {
+        let mut shell = group_menu(egui::pos2(100.0, 100.0));
+        assert!(shell.dialogs.host.is_none(), "the menu is only a menu");
+        click_menu_row(&mut shell, "Add host…");
+        let draft = shell
+            .dialogs
+            .host
+            .as_ref()
+            .expect("Add host… opened no dialog")
+            .draft
+            .clone();
+        assert_eq!(
+            draft.group_id.as_deref(),
+            Some("g1"),
+            "the host is filed into the group the menu belonged to"
+        );
+        // Saving the draft files the host under that group, not the ungrouped list.
+        shell.save_host(draft.clone());
+        let members: Vec<_> = shell
+            .hosts
+            .hosts_in_group("g1")
+            .iter()
+            .map(|host| host.id.clone())
+            .collect();
+        assert_eq!(members, [draft.id]);
+    }
+
+    #[test]
+    fn a_groups_menu_still_edits_and_deletes_the_group() {
+        let mut shell = group_menu(egui::pos2(100.0, 100.0));
+        click_menu_row(&mut shell, "Edit group…");
+        let edit = shell
+            .dialogs
+            .group_edit
+            .as_ref()
+            .expect("Edit group… opened no dialog");
+        assert_eq!(edit.name, "Ops");
+
+        let mut shell = group_menu(egui::pos2(100.0, 100.0));
+        click_menu_row(&mut shell, "Delete group");
+        assert!(
+            shell.hosts.groups.is_empty(),
+            "the group survived its deletion"
         );
     }
 
