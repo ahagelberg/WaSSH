@@ -10,7 +10,9 @@
 //! host. One call is in flight at a time, which is all the agent's single waiting slot
 //! allows: a script may `Promise.all` a batch, but the calls still run in order. A call the
 //! agent does not answer within [`MAX_CALL_MS`] is failed by the agent, so a command that
-//! hangs rejects the promise instead of stalling the run forever.
+//! hangs rejects the promise instead of stalling the run forever. The run as a whole is held
+//! to its budget plus [`RUN_GRACE_MS`], so waiting on tools cannot stretch a twenty-second
+//! script into an hour of silence.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +23,9 @@ use rquickjs::{Context, Function, Runtime};
 
 /// Longest a script may execute, not counting the time it spends waiting on a tool call.
 pub const MAX_EXEC_MS: u64 = 20_000;
+/// The wait a run is allowed on top of its budget, so a slow tool call is not cut off at the
+/// very end of the budget but a stall cannot hold the conversation either.
+pub const RUN_GRACE_MS: u64 = 60_000;
 /// Longest a script waits on one tool call before it is failed with a timeout.
 pub const MAX_CALL_MS: u64 = 600_000;
 /// Longest a script may execute when the user grants it more time.

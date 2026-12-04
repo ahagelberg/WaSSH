@@ -26,6 +26,11 @@
 
 ### Fixed
 
+- A script the agent runs stops when its time is up, even while it waits on a tool. The twenty
+  seconds a script gets counted only the JavaScript it ran: a command that never answered — or a
+  loop of them, 100 calls of ten minutes each — held the chat with no way out but stopping it.
+  A run now ends a minute after its budget, waiting included, and the tool call it was waiting on
+  is cancelled. A longer run the user approved gets its own time plus the same minute.
 - Every one-shot request to an OpenAI-compatible provider is accepted again. Chat titles,
   compaction summaries and the "let the model vet uncommon commands" check are asked for with
   `stream: false`, but the request still carried `stream_options`, which a provider refuses

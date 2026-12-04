@@ -1501,7 +1501,9 @@ cannot change anything yourself, and the user switches to Agent mode to carry th
 `await tools.<name>(args)` runs a tool and resolves to its JSON result (`{{ ok: true, text }}`), \
 and a failed call throws. A script gets {} seconds of JavaScript — time spent waiting on a \
 tool does not count — and up to {} tool calls; one call that has not answered within {} \
-seconds fails with a timeout. Pass `timeoutSeconds` to ask for a longer run than {} seconds, \
+seconds fails with a timeout, and the run as a whole ends {} seconds after its budget, \
+waiting included, so a command that never answers stops the script instead of the round. Pass \
+`timeoutSeconds` to ask for a longer run than {} seconds, \
 up to {}; the user is asked to approve it. Pass `background: true` to run it beside the \
 conversation and collect it later with `script_result {{ id }}`. Run multiple tool calls in one \
 go when it makes sense: put every call a step needs in a single script, batch independent \
@@ -1517,6 +1519,7 @@ the commands. Callable now:",
             super::script::MAX_EXEC_MS / 1_000,
             super::script::MAX_CALLS,
             super::script::MAX_CALL_MS / 1_000,
+            super::script::RUN_GRACE_MS / 1_000,
             super::script::MAX_EXEC_MS / 1_000,
             super::script::MAX_TIMEOUT_MS / 1_000
         ));

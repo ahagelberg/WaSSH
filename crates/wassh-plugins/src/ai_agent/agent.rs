@@ -218,6 +218,10 @@ struct ScriptRun {
     calls: Vec<ScriptRow>,
     /// When the call it is waiting on started.
     since: Option<std::time::Instant>,
+    /// How long its JavaScript may run, for the message a stop writes.
+    budget_ms: u64,
+    /// When the whole run must be over, waiting on tools included.
+    deadline: std::time::Instant,
     /// Where its events and answers travel.
     job: script::ScriptJob,
 }
@@ -1636,6 +1640,12 @@ impl Agent {
             return true;
         }
         let mut progressed = false;
+        // A script cannot outlive its budget, whatever it is waiting on: the sandbox, a
+        // command, or the card that would let the command start.
+        if self.script_outlived_its_run() {
+            self.stop_overrunning_script(session);
+            return true;
+        }
         match &self.phase {
             Some(Phase::Streaming { turn, .. }) => {
                 let turn = *turn;
@@ -1732,6 +1742,55 @@ impl Agent {
         }
         progressed |= self.poll_flights(session);
         progressed
+    }
+
+    /// Whether the running script has outlived its budget and the grace that follows it.
+    fn script_outlived_its_run(&self) -> bool {
+        self.script
+            .as_ref()
+            .is_some_and(|run| std::time::Instant::now() >= run.deadline)
+    }
+
+    /// Stop a script that has outlived its budget, waiting included.
+    ///
+    /// A tool that never answers would otherwise hold the run — and the conversation — for
+    /// as long as the user leaves it, because time spent waiting does not count against the
+    /// JavaScript budget. What the script is waiting on is cancelled and the model is told
+    /// how long it ran, so it can hand long work to a background command instead.
+    fn stop_overrunning_script(&mut self, session: Session<'_, '_>) {
+        let Some(seconds) = self.script.as_ref().map(|run| run.budget_ms / 1_000) else {
+            return;
+        };
+        let mut waiting: Vec<String> = self
+            .script
+            .as_ref()
+            .map(|run| run.inflight.iter().map(|flight| flight.key.clone()).collect())
+            .unwrap_or_default();
+        if let Some(Phase::Running {
+            waiting: Waiting::Command { key, .. },
+            ..
+        }) = &self.phase
+        {
+            waiting.push(key.clone());
+        }
+        if let Some(access) = session.as_mut() {
+            for key in &waiting {
+                access.cancel(key);
+            }
+        }
+        if let Some(run) = self.script.as_mut() {
+            run.inflight.clear();
+            run.inner = None;
+            run.since = None;
+        }
+        self.finish_script(
+            Err(format!(
+                "The script ran for more than {seconds} seconds and was stopped. Long work \
+belongs in run_command_background, or a script that asks for more time."
+            )),
+            String::new(),
+            session,
+        );
     }
 
     /// Answer the calls a script runs beside the conversation's turn.
@@ -3712,6 +3771,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 console: String::new(),
             };
         }
+        let budget_ms = tools::script_seconds(arguments) * 1_000;
         self.script = Some(ScriptRun {
             outer: call.clone(),
             turn,
@@ -3719,7 +3779,12 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             inflight: Vec::new(),
             calls: Vec::new(),
             since: None,
-            job: script::spawn_with_budget(&code, tools::script_seconds(arguments) * 1_000),
+            budget_ms,
+            // Waiting on a tool does not count against the JavaScript budget, so the run
+            // itself is bounded: its budget plus a grace for one slow call.
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_millis(budget_ms + script::RUN_GRACE_MS),
+            job: script::spawn_with_budget(&code, budget_ms),
         });
         self.phase = Some(Phase::Running {
             call,
@@ -7028,6 +7093,61 @@ mod tests {
         assert!(failed, "{result:?}");
         let result = result.clone().expect("the failure is recorded");
         assert!(result.contains("did not answer within"), "{result}");
+    }
+
+    #[test]
+    fn a_script_that_outlives_its_run_is_stopped() {
+        let mut agent = Agent::new();
+        when_offered(&mut agent, TOOL_DEV_GREP);
+        let mut fake = FakeSession::default();
+        // Start the script without driving it, so nothing answers its call.
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.begin_tool(
+                ApiToolCall {
+                    id: "c1".to_owned(),
+                    name: TOOL_RUN_SCRIPT.to_owned(),
+                    arguments: serde_json::json!({
+                        "code": "await tools.dev_grep_search({ pattern: 'x', path: '/' });"
+                    })
+                    .to_string(),
+                },
+                &mut session,
+            );
+        }
+        for _ in 0..SCRIPT_POLL_STEPS {
+            if matches!(agent.phase, Some(Phase::Running { waiting: Waiting::Command { .. }, .. }))
+            {
+                break;
+            }
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.poll(&mut session);
+            std::thread::yield_now();
+        }
+        let command_key = agent.keys.probe.clone();
+        // Pretend the run started longer ago than its budget and grace.
+        agent
+            .script
+            .as_mut()
+            .expect("the script is running")
+            .deadline = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            assert!(agent.poll(&mut session), "the deadline was looked at");
+        }
+        assert!(
+            fake.cancelled.iter().any(|key| *key == command_key),
+            "the stalled command is stopped: {:?}",
+            fake.cancelled
+        );
+        assert!(agent.script.is_none(), "the run is over");
+        assert!(agent.phase.is_none(), "the turn is settled");
+        let Some(ApiMessage::Tool { content, .. }) = agent.history.last() else {
+            panic!("the outer call was answered: {:?}", agent.history.last());
+        };
+        assert!(content.contains("ran for more than 20 seconds"), "{content}");
+        assert!(content.contains("run_command_background"), "{content}");
+        assert!(agent.needs_reply);
     }
 
     #[test]
