@@ -9,10 +9,11 @@
 - A **Screens** panel lists the GNU Screen and tmux sessions on the session's host as cards, each
   card naming the tool that runs it, the session's name (or its process id when it has none), when
   it started (shown year-first, not in the host's order) and whether anyone is attached — the
-  card's button reads Attach, and turns into a Detach while someone is on the session, whose whole
-  card is washed with the accent. Click a card to take the session over in the tab's terminal; the
-  panel can also start a new named session in either tool, give one another name, or end it, from
-  its card or right-click menu.
+  card's button reads Attach, turns into a Detach while someone is on the session, whose whole
+  card is washed with the accent, and into a Wipe when the socket outlived its session, which is
+  the only action such a card and its menu offer. Click a card to take the session over in the
+  tab's terminal; the panel can also start a new named session in either tool, give one another
+  name, or end it, from its card or right-click menu.
 - The MQTT analyser's **Publish** controls can be collapsed independently of saved messages, so
   the topic tree and message details can use more of the panel.
 - Bots for the AI agent: **code review**, **testing**, **server security audit** and

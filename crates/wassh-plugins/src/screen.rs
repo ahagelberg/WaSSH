@@ -1,9 +1,10 @@
 //! Terminal multiplexer sessions: the Screens pane.
 //!
 //! The pane lists the GNU Screen and tmux sessions running on the session's host as cards,
-//! asks the host to detach, rename or end one, and types an attach command into the tab's
-//! terminal so the terminal ends up inside the session. Every question and every change
-//! goes through [`CommandAccess`], so nothing here touches the connection directly.
+//! asks the host to detach, rename, end or wipe one, and types an attach command into the
+//! tab's terminal so the terminal ends up inside the session. A dead socket has no session
+//! behind it, so it offers only to be wiped. Every question and every change goes through
+//! [`CommandAccess`], so nothing here touches the connection directly.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -41,6 +42,8 @@ const ZONE_MARKER: &str = "__WASSH_ZONE__";
 /// Said when the host has neither tool.
 const NO_MULTIPLEXER: &str =
     "Neither screen nor tmux is installed on this host; install one to see its sessions here.";
+/// What the toast for a wipe says it did, before any failure is appended.
+const WIPE_NOTE: &str = "Removed dead sockets";
 /// Separator tmux puts between the fields it prints for a session.
 ///
 /// A tab cannot appear in a session name, and the format string is built here rather than
@@ -109,6 +112,11 @@ impl ScreenState {
     /// Whether a client is on the session right now.
     pub fn is_attached(self) -> bool {
         matches!(self, Self::Attached)
+    }
+
+    /// Whether the session is gone and only its socket is left to remove.
+    pub fn is_dead(self) -> bool {
+        matches!(self, Self::Dead)
     }
 }
 
@@ -829,6 +837,7 @@ impl ScreenHelper {
             ui.allocate_exact_size(egui::Vec2::new(CARD_WIDTH, CARD_HEIGHT), Sense::click());
         let hovered = response.hovered();
         let attached = session.state.is_attached();
+        let dead = session.state.is_dead();
         // An attached session's card is washed with the accent, so the one this terminal is
         // on stands out before the button is read.
         let fill = if attached {
@@ -853,7 +862,9 @@ impl ScreenHelper {
             egui::Stroke::new(1.0, to_color32(border)),
             egui::StrokeKind::Inside,
         );
-        if hovered {
+        // A dead card's click does nothing, so it must not look clickable; its menu still
+        // opens a wipe from a right click.
+        if hovered && !dead {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         // A session screen named itself has no chosen name; the socket is where its tty name
@@ -924,22 +935,31 @@ impl ScreenHelper {
                 .max_rect(buttons)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        // The single button tells the state: an attached session offers to detach it.
-        let action = if attached { "Detach" } else { "Attach" };
+        // The single button tells the state: an attached session offers to detach it, a
+        // dead one only to wipe its socket, and a live detached one to attach.
+        let action = if dead {
+            "Wipe"
+        } else if attached {
+            "Detach"
+        } else {
+            "Attach"
+        };
         if Button::new(action)
             .compact()
             .active(attached)
             .show(&mut buttons_ui, palette)
             .clicked()
         {
-            if attached {
+            if dead {
+                self.run(access, wipe_command().to_owned(), WIPE_NOTE.to_owned());
+            } else if attached {
                 let note = format!("Detached {}", session.title());
                 self.run(access, detach_command(session), note);
             } else {
                 *typed = Some(attach_command(session));
             }
         }
-        if response.clicked() {
+        if response.clicked() && !dead {
             *typed = Some(attach_command(session));
         } else if response.secondary_clicked() {
             let at = response
@@ -999,8 +1019,7 @@ impl ScreenHelper {
                 self.run(access, quit_command(&session), note);
             }
             MenuAction::Wipe => {
-                let note = "Removed dead sockets".to_owned();
-                self.run(access, wipe_command().to_owned(), note);
+                self.run(access, wipe_command().to_owned(), WIPE_NOTE.to_owned());
             }
         }
     }
@@ -1063,37 +1082,41 @@ impl ScreenHelper {
 
 /// The rows one session's menu offers, and what each does.
 fn session_menu(session: &ScreenSession) -> (Vec<MenuItem>, Vec<Option<MenuAction>>) {
+    // A dead socket outlived its session: nothing can attach to it, so the only row left
+    // removes it.
+    if session.state.is_dead() {
+        return (
+            vec![MenuItem::danger("Wipe dead socket")],
+            vec![Some(MenuAction::Wipe)],
+        );
+    }
     let attach = if session.state.is_attached() {
         "Attach (take over)"
     } else {
         "Attach"
     };
-    let mut items = vec![
-        MenuItem::new(attach),
-        MenuItem::new("Attach without detaching others"),
-        MenuItem::new("Copy attach command"),
-        MenuItem::Separator,
-        MenuItem::new("Detach"),
-        MenuItem::new("Rename…"),
-        MenuItem::Separator,
-    ];
-    let mut picks = vec![
-        Some(MenuAction::Attach),
-        Some(MenuAction::AttachOnly),
-        Some(MenuAction::Copy),
-        None,
-        Some(MenuAction::Detach),
-        Some(MenuAction::Rename),
-        None,
-    ];
-    if session.state == ScreenState::Dead {
-        items.push(MenuItem::danger("Remove dead socket"));
-        picks.push(Some(MenuAction::Wipe));
-    } else {
-        items.push(MenuItem::danger("Terminate"));
-        picks.push(Some(MenuAction::Quit));
-    }
-    (items, picks)
+    (
+        vec![
+            MenuItem::new(attach),
+            MenuItem::new("Attach without detaching others"),
+            MenuItem::new("Copy attach command"),
+            MenuItem::Separator,
+            MenuItem::new("Detach"),
+            MenuItem::new("Rename…"),
+            MenuItem::Separator,
+            MenuItem::danger("Terminate"),
+        ],
+        vec![
+            Some(MenuAction::Attach),
+            Some(MenuAction::AttachOnly),
+            Some(MenuAction::Copy),
+            None,
+            Some(MenuAction::Detach),
+            Some(MenuAction::Rename),
+            None,
+            Some(MenuAction::Quit),
+        ],
+    )
 }
 
 /// Why a change failed, when it did.
@@ -1772,9 +1795,11 @@ mod tests {
                 .any(|(_, text)| text.contains("PID 4242") && text.contains("2026-11-30")),
             "the pid and start time are on the card: {texts:?}"
         );
-        // The button carries the state: only the attached session offers to detach.
+        // The button carries the state: only the attached session offers to detach, and the
+        // dead socket offers to be wiped rather than attached.
         assert_eq!(texts.iter().filter(|(_, text)| text == "Detach").count(), 1);
-        assert_eq!(texts.iter().filter(|(_, text)| text == "Attach").count(), 2);
+        assert_eq!(texts.iter().filter(|(_, text)| text == "Attach").count(), 1);
+        assert_eq!(texts.iter().filter(|(_, text)| text == "Wipe").count(), 1);
     }
 
     #[test]
@@ -1889,5 +1914,60 @@ mod tests {
         right_click(&mut pane, &mut access, at);
         assert!(pane.menu.is_open(), "the card's menu opened");
         assert_eq!(pane.menu_target.as_deref(), Some("4242.main"));
+    }
+
+    #[test]
+    fn a_dead_socket_is_wiped_rather_than_attached() {
+        let mut pane = pane();
+        let mut access = Stub::default();
+        let (_, texts) = painted(&mut pane, &mut access, Vec::new());
+        let at = centre_of(&texts, "gone").expect("the dead card drew its name");
+        let (typed, _) = painted(
+            &mut pane,
+            &mut access,
+            click_at(at, egui::PointerButton::Primary),
+        );
+        assert_eq!(typed, None, "a dead socket has no session to attach to");
+
+        let (_, texts) = painted(&mut pane, &mut access, Vec::new());
+        let at = centre_of(&texts, "Wipe").expect("the dead card offers to wipe");
+        painted(
+            &mut pane,
+            &mut access,
+            click_at(at, egui::PointerButton::Primary),
+        );
+        assert_eq!(access.command_for(ACTION_KEY), Some("screen -wipe"));
+        assert_eq!(pane.action_note.as_deref(), Some(WIPE_NOTE));
+    }
+
+    #[test]
+    fn the_menu_of_a_dead_socket_only_offers_the_wipe() {
+        // The rows themselves: nothing can attach to a socket whose session is gone.
+        let (items, picks) = session_menu(&sessions()[2]);
+        let labels: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { label, .. } => Some(label.as_str()),
+                MenuItem::Separator => None,
+            })
+            .collect();
+        assert_eq!(labels, ["Wipe dead socket"]);
+        assert_eq!(picks, [Some(MenuAction::Wipe)]);
+
+        // And a right-click on the card opens that menu.
+        let mut pane = pane();
+        let mut access = Stub::default();
+        let (_, texts) = painted(&mut pane, &mut access, Vec::new());
+        let at = centre_of(&texts, "gone").expect("the dead card drew its name");
+        right_click(&mut pane, &mut access, at);
+        assert_eq!(pane.menu_target.as_deref(), Some("4444.gone"));
+        assert_eq!(pane.menu_picks, [Some(MenuAction::Wipe)]);
+
+        // A live session's menu keeps its actions and offers no wipe.
+        let (items, _) = session_menu(&sessions()[0]);
+        assert!(!items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { label, .. } if label.contains("Wipe")
+        )));
     }
 }
