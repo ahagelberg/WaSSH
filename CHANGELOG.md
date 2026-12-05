@@ -27,6 +27,9 @@
 
 ### Fixed
 
+- A folder dropped on the Files pane is uploaded as the tree it is, keeping its name and its
+  sub-folders, instead of being read as a file and failing with "Is a directory". A drop can mix
+  folders and files; everything lands in the folder on screen, one transfer row per folder or file.
 - A script the agent runs stops when its time is up, even while it waits on a tool. The twenty
   seconds a script gets counted only the JavaScript it ran: a command that never answered — or a
   loop of them, 100 calls of ten minutes each — held the chat with no way out but stopping it.

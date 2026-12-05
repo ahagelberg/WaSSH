@@ -668,6 +668,15 @@ impl SftpAccess for SideSession {
         }
     }
 
+    fn upload_tree(&mut self, items: Vec<String>, dir: &str) {
+        // A side connection has no folder tree to walk on the host, so each path is
+        // sent on its own into `dir`.
+        for item in items {
+            let name = item.rsplit(['/', '\\']).next().unwrap_or(&item).to_owned();
+            self.upload(&item, &format!("{}/{name}", dir.trim_end_matches('/')));
+        }
+    }
+
     fn download_zip(&mut self, _items: Vec<String>, _archive: &str) {}
 
     fn transfers(&self) -> Vec<wassh_plugins::files::TransferRow> {

@@ -3007,6 +3007,8 @@ mod tests {
             None
         }
         fn download_tree(&mut self, _items: Vec<String>, _dir: &str) {}
+
+        fn upload_tree(&mut self, _items: Vec<String>, _dir: &str) {}
         fn download_zip(&mut self, _items: Vec<String>, _archive: &str) {}
         fn transfers(&self) -> Vec<crate::files::TransferRow> {
             Vec::new()

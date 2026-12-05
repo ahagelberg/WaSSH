@@ -303,6 +303,34 @@ fn run(
             }
             Ok(SftpOutcome::Transferred { bytes })
         }
+        SftpRequest::UploadTree { items, dir } => {
+            // A local tab's host is this machine: the walk that places files under `dir`
+            // is the same one a tree download uses, in the other direction.
+            let target_root = local_path(&dir);
+            let mut files = Vec::new();
+            let mut scanned = 0;
+            report.scanning(scanned);
+            for item in &items {
+                collect_tree(
+                    &display(item),
+                    &target_root,
+                    &mut files,
+                    report,
+                    &mut scanned,
+                    stop,
+                )?;
+            }
+            report.total(files.iter().map(|(_, _, size)| *size).sum());
+            let mut bytes = 0;
+            for (source, target, _) in &files {
+                if let SftpOutcome::Transferred { bytes: moved } =
+                    copy_file(source, target, false, report, stop)?
+                {
+                    bytes += moved;
+                }
+            }
+            Ok(SftpOutcome::Transferred { bytes })
+        }
         // A local copy moves no bytes between machines, so the scratch file the
         // SFTP path streams through is not needed: `fs::copy` does the whole job.
         SftpRequest::CopyMany {
@@ -821,6 +849,26 @@ mod tests {
         let bytes = transferred(execute(SftpRequest::DownloadTree {
             items: vec![sandbox.at("docs")],
             dir: target.path.clone(),
+        }));
+        assert_eq!(bytes, 2);
+        assert_eq!(
+            std::fs::read(target.path.join("docs").join("inner").join("b.txt")).expect("read"),
+            b"b"
+        );
+    }
+
+    #[test]
+    fn a_tree_upload_keeps_the_folder_layout() {
+        let sandbox = Sandbox::new("upload-tree");
+        std::fs::create_dir_all(sandbox.path.join("docs").join("inner")).expect("mkdir");
+        std::fs::write(sandbox.path.join("docs").join("a.txt"), b"a").expect("write");
+        std::fs::write(sandbox.path.join("docs").join("inner").join("b.txt"), b"b")
+            .expect("write");
+        let target = Sandbox::new("upload-tree-target");
+
+        let bytes = transferred(execute(SftpRequest::UploadTree {
+            items: vec![sandbox.path.join("docs")],
+            dir: display(&target.path),
         }));
         assert_eq!(bytes, 2);
         assert_eq!(

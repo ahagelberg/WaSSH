@@ -133,6 +133,9 @@ pub trait SftpAccess {
     /// Fetch each path (file or whole directory) into `dir` on this machine.
     fn download_tree(&mut self, items: Vec<String>, dir: &str);
 
+    /// Upload each path (a file or a whole directory tree) into `dir`.
+    fn upload_tree(&mut self, items: Vec<String>, dir: &str);
+
     /// Fetch `items` into a temporary directory and write `archive` from it.
     fn download_zip(&mut self, items: Vec<String>, archive: &str);
 
@@ -881,21 +884,7 @@ impl Plugin for Files {
                 .collect()
         });
         if !dropped.is_empty() && connected {
-            let items: Vec<(String, String)> = dropped
-                .iter()
-                .filter_map(|local| {
-                    file_name(local).map(|name| (local.clone(), join_remote(&self.path, name)))
-                })
-                .collect();
-            if !items.is_empty() {
-                let count = items.len();
-                access.upload_many(items);
-                self.set_notice(
-                    format!("Uploading {count} file{}", plural(count)),
-                    false,
-                    now,
-                );
-            }
+            self.upload_dropped(access, dropped, now);
         }
 
         self.poll_dialog(access, now);
@@ -1795,6 +1784,39 @@ impl Files {
         if stop {
             access.stop_transfer();
         }
+    }
+
+    /// Send dropped paths into the folder on screen: each folder as the tree it is,
+    /// each file as one row.
+    fn upload_dropped(&mut self, access: &mut dyn SessionAccess, dropped: Vec<String>, now: f64) {
+        let mut files = Vec::new();
+        let mut folders = Vec::new();
+        for local in dropped {
+            let Some(name) = file_name(&local) else {
+                continue;
+            };
+            // A dropped path may be a folder: it is sent whole, keeping its name.
+            if std::path::Path::new(&local).is_dir() {
+                folders.push(local);
+            } else {
+                files.push((local.clone(), join_remote(&self.path, name)));
+            }
+        }
+        let count = files.len() + folders.len();
+        if count == 0 {
+            return;
+        }
+        if !folders.is_empty() {
+            access.upload_tree(folders, &self.path);
+        }
+        if !files.is_empty() {
+            access.upload_many(files);
+        }
+        self.set_notice(
+            format!("Uploading {count} item{}", plural(count)),
+            false,
+            now,
+        );
     }
 
     /// Send every chosen local file into `dir`, one row each.
@@ -3306,6 +3328,7 @@ mod tests {
         modes: Vec<(String, u32)>,
         contents: std::collections::HashMap<String, FileContent>,
         upload_batches: Vec<Vec<(String, String)>>,
+        upload_trees: Vec<(Vec<String>, String)>,
         download_batches: Vec<Vec<(String, String)>>,
         copies: Vec<(Vec<(String, String)>, bool)>,
         trees: Vec<(Vec<String>, String)>,
@@ -3398,6 +3421,10 @@ mod tests {
 
         fn upload_many(&mut self, items: Vec<(String, String)>) {
             self.upload_batches.push(items);
+        }
+
+        fn upload_tree(&mut self, items: Vec<String>, dir: &str) {
+            self.upload_trees.push((items, dir.to_owned()));
         }
 
         fn download_many(&mut self, items: Vec<(String, String)>) {
@@ -4886,6 +4913,63 @@ mod tests {
         plugin.send_uploads(&mut access, Vec::new(), 0.0);
         assert_eq!(access.upload_batches.len(), 1);
         assert!(access.error.is_some());
+    }
+
+    #[test]
+    fn a_dropped_folder_is_uploaded_whole() {
+        // The pane asks this machine's disk what a dropped path is, so the test needs a
+        // real folder.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("wassh-drop-{nanos}"));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let local = folder.to_string_lossy().into_owned();
+
+        let mut plugin = Files::default();
+        plugin.path = "/home/dev/docs".to_owned();
+        let mut access = FakeAccess::default();
+        plugin.upload_dropped(&mut access, vec![local.clone()], 0.0);
+
+        assert_eq!(
+            access.upload_trees.last().cloned(),
+            Some((vec![local], "/home/dev/docs".to_owned())),
+            "a folder is sent as a tree into the folder on screen"
+        );
+        assert!(
+            access.upload_batches.is_empty(),
+            "a folder is not sent as a file"
+        );
+        assert_eq!(
+            plugin.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Uploading 1 item")
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_dropped_file_keeps_the_file_upload() {
+        let mut plugin = Files::default();
+        plugin.path = "/home/dev/docs".to_owned();
+        let mut access = FakeAccess::default();
+        plugin.upload_dropped(
+            &mut access,
+            vec!["/tmp/not-a-folder-anywhere.txt".to_owned()],
+            0.0,
+        );
+        assert!(access.upload_trees.is_empty());
+        assert_eq!(
+            access.upload_batches.last().cloned().unwrap_or_default(),
+            [(
+                "/tmp/not-a-folder-anywhere.txt".to_owned(),
+                "/home/dev/docs/not-a-folder-anywhere.txt".to_owned()
+            )]
+        );
+        assert_eq!(
+            plugin.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Uploading 1 item")
+        );
     }
 
     #[test]

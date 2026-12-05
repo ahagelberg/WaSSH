@@ -241,6 +241,10 @@ fn map_request(root: &Root, request: SftpRequest) -> SftpRequest {
             items: items.into_iter().map(|item| host(&item)).collect(),
             dir,
         },
+        SftpRequest::UploadTree { items, dir } => SftpRequest::UploadTree {
+            items,
+            dir: host(&dir),
+        },
         SftpRequest::CopyMany {
             items,
             scratch,

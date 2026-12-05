@@ -272,6 +272,13 @@ pub enum SftpRequest {
         /// Local directory that receives them, keeping their names.
         dir: PathBuf,
     },
+    /// Upload each path (a file or a whole directory tree) into `dir`.
+    UploadTree {
+        /// Local paths to send.
+        items: Vec<PathBuf>,
+        /// Remote directory that receives them, keeping their names.
+        dir: String,
+    },
     /// Copy remote files to other remote paths.
     ///
     /// SFTP has no server-side copy, so each file is streamed through `scratch`
@@ -477,6 +484,50 @@ pub(crate) async fn run(
             }
             Ok(SftpOutcome::Transferred { bytes })
         }
+        SftpRequest::UploadTree { items, dir } => {
+            // Walk each tree first, so the bar covers all of it from the first file.
+            let mut trees = Vec::new();
+            let mut scanned = 0;
+            report.scanning(scanned);
+            for item in items {
+                let Some(name) = item.file_name().map(|name| name.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let target = join_remote(&dir, &name);
+                let tree = scan_upload_tree(item, &mut report, &mut scanned).await?;
+                trees.push((target, tree));
+            }
+            report.total(
+                trees
+                    .iter()
+                    .flat_map(|(_, tree)| &tree.files)
+                    .map(|(_, _, size)| *size)
+                    .sum(),
+            );
+            let mut bytes = 0;
+            for (target, tree) in &trees {
+                // The walk lists a directory before what is in it, so every file lands
+                // in a folder that exists.
+                for relative in &tree.dirs {
+                    let path = if relative.is_empty() {
+                        target.clone()
+                    } else {
+                        join_remote(target, relative)
+                    };
+                    ensure_dir(&session, &path).await?;
+                }
+                for (local, relative, _) in &tree.files {
+                    let remote = join_remote(target, relative);
+                    if let SftpOutcome::Transferred { bytes: moved } =
+                        upload(&session, local, &remote, &mut report, false).await?
+                    {
+                        bytes += moved;
+                    }
+                }
+            }
+            Ok(SftpOutcome::Transferred { bytes })
+        }
         SftpRequest::CopyMany {
             items,
             scratch,
@@ -610,6 +661,107 @@ fn base_name(path: &str) -> &str {
         .rsplit('/')
         .next()
         .unwrap_or("download")
+}
+
+/// Join a host directory and a name with exactly one `/` between them.
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// A local tree to send, with the layout it keeps on the host.
+#[derive(Default)]
+struct UploadTree {
+    /// Directories under the dropped path, a directory before what it holds, as
+    /// `/`-joined paths relative to the dropped path (which is `""`).
+    dirs: Vec<String>,
+    /// Files as `(local, relative, size)`.
+    files: Vec<(std::path::PathBuf, String, u64)>,
+}
+
+/// Scan `root` into the directories to make and the files to send.
+///
+/// Links are skipped: they point at something else on this machine, which is not part of
+/// the tree being uploaded.
+async fn scan_upload_tree(
+    root: std::path::PathBuf,
+    report: &mut Report,
+    scanned: &mut u64,
+) -> Result<UploadTree, String> {
+    let mut tree = UploadTree::default();
+    walk_upload_tree(root, String::new(), &mut tree, report, scanned).await?;
+    Ok(tree)
+}
+
+async fn walk_upload_tree(
+    local: std::path::PathBuf,
+    relative: String,
+    tree: &mut UploadTree,
+    report: &mut Report,
+    scanned: &mut u64,
+) -> Result<(), String> {
+    let metadata = tokio::fs::symlink_metadata(&local)
+        .await
+        .map_err(|error| format!("reading {}: {error}", local.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        tree.files.push((local, relative, metadata.len()));
+        return Ok(());
+    }
+    tree.dirs.push(relative.clone());
+    let mut read = tokio::fs::read_dir(&local)
+        .await
+        .map_err(|error| format!("listing {}: {error}", local.display()))?;
+    let mut children = Vec::new();
+    while let Some(entry) = read
+        .next_entry()
+        .await
+        .map_err(|error| format!("listing {}: {error}", local.display()))?
+    {
+        children.push(entry.path());
+    }
+    report.scanning(*scanned);
+    children.sort();
+    for child in children {
+        let Some(name) = child
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let child_relative = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        *scanned += 1;
+        if (*scanned).is_multiple_of(SCAN_REPORT_EVERY) {
+            report.scanning(*scanned);
+        }
+        Box::pin(walk_upload_tree(child, child_relative, tree, report, scanned)).await?;
+    }
+    Ok(())
+}
+
+/// Make `path` on the host, accepting a directory that is already there.
+async fn ensure_dir(session: &SftpSession, path: &str) -> Result<(), String> {
+    let error = match session.create_dir(path.to_owned()).await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    if session
+        .symlink_metadata(path.to_owned())
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return Ok(());
+    }
+    Err(format!("creating {path}: {error}"))
 }
 
 /// Collect every file under `remote` as `(remote, local, size)`, keeping its name under
@@ -963,5 +1115,37 @@ mod tests {
             0
         );
         assert!(sink.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tree_scan_lists_directories_before_their_files() {
+        let root = std::env::temp_dir().join(format!(
+            "wassh-scan-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("docs").join("inner")).expect("mkdir");
+        std::fs::write(root.join("docs").join("a.txt"), b"one").expect("write");
+        std::fs::write(root.join("docs").join("inner").join("b.txt"), b"two2")
+            .expect("write");
+
+        let mut report = Report::default();
+        let mut scanned = 0;
+        let tree = scan_upload_tree(root.join("docs"), &mut report, &mut scanned)
+            .await
+            .expect("scan");
+
+        assert_eq!(tree.dirs, ["", "inner"], "a folder comes before its contents");
+        let files: Vec<(&str, u64)> = tree
+            .files
+            .iter()
+            .map(|(_, relative, size)| (relative.as_str(), *size))
+            .collect();
+        assert_eq!(files, [("a.txt", 3), ("inner/b.txt", 4)]);
+        assert_eq!(scanned, 3, "every entry under the folder was inspected");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

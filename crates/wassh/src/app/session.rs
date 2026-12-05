@@ -3344,6 +3344,18 @@ impl wassh_plugins::SftpAccess for SessionEntry {
         );
     }
 
+    fn upload_tree(&mut self, items: Vec<String>, dir: &str) {
+        // A folder is one transfer, so the pane shows one row for the whole tree.
+        self.enqueue_transfer(
+            wassh_ssh::SftpRequest::UploadTree {
+                items: items.into_iter().map(std::path::PathBuf::from).collect(),
+                dir: dir.to_owned(),
+            },
+            TransferDirection::Upload,
+            dir.to_owned(),
+        );
+    }
+
     fn download_zip(&mut self, items: Vec<String>, archive: &str) {
         let dir = std::env::temp_dir().join(format!("wassh-zip-{}", items.len()));
         let _ = std::fs::remove_dir_all(&dir);
