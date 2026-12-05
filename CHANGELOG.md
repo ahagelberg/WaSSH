@@ -27,6 +27,13 @@
 
 ### Fixed
 
+- Files dragged from Double Commander now land in the Files pane. Double Commander starts
+  its own X11 drag only once the pointer has already left its window, so its drop can
+  arrive before the file list has been read; the drop was thrown away — while the source
+  was told it succeeded — and nothing was uploaded. A drop that arrives before its list is
+  now kept and completed when the list arrives, and the list itself is read more
+  tolerantly: LF or CR line endings, comment lines, `file:/path`, and a single unusable
+  entry no longer discards the rest. A list that still cannot be read says why on stderr.
 - A folder dropped on the Files pane is uploaded as the tree it is, keeping its name and its
   sub-folders, instead of being read as a file and failing with "Is a directory". A drop can mix
   folders and files; everything lands in the folder on screen, one transfer row per folder or file.

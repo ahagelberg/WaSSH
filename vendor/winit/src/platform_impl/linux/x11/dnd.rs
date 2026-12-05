@@ -7,6 +7,8 @@ use std::sync::Arc;
 use percent_encoding::percent_decode;
 use x11rb::protocol::xproto::{self, ConnectionExt};
 
+use crate::window::WindowId;
+
 use super::atoms::AtomName::None as DndNone;
 use super::atoms::*;
 use super::{util, CookieResultExt, X11Error, XConnection};
@@ -47,11 +49,21 @@ pub struct Dnd {
     pub source_window: Option<xproto::Window>,
     // Populated by SelectionNotify event handler (triggered by XdndPosition event handler)
     pub result: Option<Result<Vec<PathBuf>, DndDataParseError>>,
+    // A drop that arrived before the selection data did: the window it landed on and
+    // the source window whose answer is still owed.
+    pub pending_drop: Option<(WindowId, xproto::Window)>,
 }
 
 impl Dnd {
     pub fn new(xconn: Arc<XConnection>) -> Result<Self, X11Error> {
-        Ok(Dnd { xconn, version: None, type_list: None, source_window: None, result: None })
+        Ok(Dnd {
+            xconn,
+            version: None,
+            type_list: None,
+            source_window: None,
+            result: None,
+            pending_drop: None,
+        })
     }
 
     pub fn reset(&mut self) {
@@ -59,6 +71,7 @@ impl Dnd {
         self.type_list = None;
         self.source_window = None;
         self.result = None;
+        self.pending_drop = None;
     }
 
     pub unsafe fn send_status(
@@ -144,31 +157,70 @@ impl Dnd {
     }
 
     pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
-        if !data.is_empty() {
-            let mut path_list = Vec::new();
-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
-                // The format is specified as protocol://host/path
-                // However, it's typically simply protocol:///path
-                let path_str = if uri.starts_with("file://") {
-                    let path_str = uri.replace("file://", "");
-                    if !path_str.starts_with('/') {
-                        // A hostname is specified
-                        // Supporting this case is beyond the scope of my mental health
-                        return Err(DndDataParseError::HostnameSpecified(path_str));
-                    }
-                    path_str
-                } else {
-                    // Only the file protocol is supported
-                    return Err(DndDataParseError::UnexpectedProtocol(uri.to_owned()));
-                };
+        if data.is_empty() {
+            return Err(DndDataParseError::EmptyData);
+        }
+        parse_uri_list(std::str::from_utf8(data)?)
+    }
+}
 
-                let path = Path::new(&path_str).canonicalize()?;
-                path_list.push(path);
-            }
-            Ok(path_list)
-        } else {
-            Err(DndDataParseError::EmptyData)
+/// The paths a `text/uri-list` payload names.
+///
+/// Every line is its own URI. The format says the lines end in CRLF, but a source that
+/// builds the list itself may end them in LF, or a bare CR, so any of the three
+/// separates them here. Each line is decoded on its own: a percent-encoded line break
+/// inside a name belongs to the name, not to the list.
+fn parse_uri_list(text: &str) -> Result<Vec<PathBuf>, DndDataParseError> {
+    let mut path_list = Vec::new();
+    let mut failure = None;
+    for line in text.split(['\r', '\n']) {
+        let line = line.trim();
+        // A comment, per RFC 2483.
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match parse_uri(line) {
+            Ok(path) => path_list.push(path),
+            // One unusable entry does not spoil the rest of the list.
+            Err(error) => failure = failure.or(Some(error)),
         }
     }
+    match (path_list.is_empty(), failure) {
+        (true, Some(error)) => Err(error),
+        (true, None) => Err(DndDataParseError::EmptyData),
+        (false, _) => Ok(path_list),
+    }
+}
+
+/// The local path one `text/uri-list` line names.
+fn parse_uri(line: &str) -> Result<PathBuf, DndDataParseError> {
+    let decoded = percent_decode(line.as_bytes()).decode_utf8()?.into_owned();
+    // The format is specified as protocol://host/path, however it is typically simply
+    // protocol:///path. `file:/path`, with one slash, is not what the format says but
+    // some sources send it.
+    let path = if let Some(rest) = decoded.strip_prefix("file://") {
+        match rest.split_once('/') {
+            // No host name; the path starts at the root.
+            Some(("", path)) => format!("/{path}"),
+            // A host name only names a file here when that file exists here.
+            Some((host, path)) => {
+                let local = format!("/{path}");
+                if !Path::new(&local).exists() {
+                    return Err(DndDataParseError::HostnameSpecified(host.to_owned()));
+                }
+                local
+            }
+            None => return Err(DndDataParseError::UnexpectedProtocol(decoded)),
+        }
+    } else if let Some(rest) = decoded.strip_prefix("file:") {
+        if !rest.starts_with('/') {
+            return Err(DndDataParseError::UnexpectedProtocol(decoded));
+        }
+        rest.to_owned()
+    } else {
+        // Only the file protocol is supported.
+        return Err(DndDataParseError::UnexpectedProtocol(decoded));
+    };
+
+    Path::new(&path).canonicalize().map_err(DndDataParseError::UnresolvablePath)
 }

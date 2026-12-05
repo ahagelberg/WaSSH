@@ -1,8 +1,30 @@
 # Vendored winit 0.30.13 (patched)
 
-Unmodified upstream source except for the Windows mixed-DPI fix below. Do not edit
-anything else here; when a winit release contains the fix (0.31 already does), delete
-this directory and the `[patch.crates-io]` entry in `../Cargo.toml`.
+Unmodified upstream source except for the two fixes below. Do not edit anything else
+here; when a winit release contains them (0.31 already has the DPI fix), delete this
+directory and the `[patch.crates-io]` entry in `../Cargo.toml`.
+
+## Patch: finish an X11 drop that arrives before its file list
+
+A source that starts its external drag late — Double Commander builds its own drag with
+`uDragDropEx` and only calls `gtk_drag_begin`/`QDrag::exec` once the pointer has already
+left its window — sends `XdndEnter`, `XdndPosition` and then `XdndDrop` in quick
+succession. `XdndDrop` emitted `DroppedFile` only when the `SelectionNotify` that carries
+`text/uri-list` had already been handled, and silently discarded the drop otherwise,
+while still telling the source the drop was accepted. The drop is now remembered, the
+list is asked for at drop time if no position had done that, and its paths are handed
+over when the answer arrives; a drop whose list cannot be read says why on stderr
+instead of vanishing.
+
+Files changed:
+
+- `src/platform_impl/linux/x11/dnd.rs`: `Dnd::pending_drop` remembers a drop waiting for
+  its list; `parse_data` reads the list line by line, splitting on CRLF, LF or CR, skips
+  comment lines, decodes each line separately, accepts `file:/path`, and keeps the
+  entries that do resolve instead of failing the whole list.
+- `src/platform_impl/linux/x11/event_processor.rs`: `XdndDrop` asks for the list and sets
+  `pending_drop` when the result is not in yet, `SelectionNotify` hands the paths over,
+  `XdndEnter` forgets a stale pending drop.
 
 ## Patch: apply the OS-suggested rect on Windows 11
 

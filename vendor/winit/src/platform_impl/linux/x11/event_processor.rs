@@ -455,6 +455,8 @@ impl EventProcessor {
             let source_window = xev.data.get_long(0) as xproto::Window;
             let flags = xev.data.get_long(1);
             let version = flags >> 24;
+            // A new drag is not the drop an earlier one may have left waiting.
+            self.dnd.pending_drop = None;
             self.dnd.version = Some(version);
             let has_more_types = flags - (flags & (c_long::MAX - 1)) == 1;
             if !has_more_types {
@@ -540,13 +542,34 @@ impl EventProcessor {
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
             let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
-                if let Some(Ok(ref path_list)) = self.dnd.result {
-                    for path in path_list {
-                        let event = Event::WindowEvent {
-                            window_id,
-                            event: WindowEvent::DroppedFile(path.clone()),
+                match &self.dnd.result {
+                    Some(Ok(path_list)) => {
+                        for path in path_list {
+                            let event = Event::WindowEvent {
+                                window_id,
+                                event: WindowEvent::DroppedFile(path.clone()),
+                            };
+                            callback(&self.target, event);
+                        }
+                    }
+                    // Nothing has been read yet: either the source dropped before its
+                    // answer, or no position was ever converted. The drop has happened
+                    // all the same: the list is asked for now, and the paths are handed
+                    // over when the answer arrives.
+                    None => {
+                        let time = if self.dnd.version.unwrap_or(5) >= 1 {
+                            xev.data.get_long(2) as xproto::Timestamp
+                        } else {
+                            // In version 0, time isn't specified
+                            x11rb::CURRENT_TIME
                         };
-                        callback(&self.target, event);
+                        unsafe { self.dnd.convert_selection(window, time) };
+                        self.dnd.pending_drop = Some((window_id, source_window));
+                    }
+                    Some(Err(error)) => {
+                        eprintln!(
+                            "drag and drop: the dropped file list could not be read ({error:?})"
+                        );
                     }
                 }
                 (source_window, DndState::Accepted)
@@ -563,7 +586,10 @@ impl EventProcessor {
                     .expect("Failed to send `XdndFinished` message.");
             }
 
+            // A drop still waiting for its list outlives the reset.
+            let pending_drop = self.dnd.pending_drop;
             self.dnd.reset();
+            self.dnd.pending_drop = pending_drop;
             return;
         }
 
@@ -605,6 +631,21 @@ impl EventProcessor {
                 }
             }
             self.dnd.result = Some(parse_result);
+        }
+
+        // A drop that arrived before this answer is handed over now.
+        if self.dnd.pending_drop.is_some() && self.dnd.result.is_some() {
+            let (drop_window, _) = self.dnd.pending_drop.take().unwrap();
+            if let Some(Ok(ref path_list)) = self.dnd.result {
+                for path in path_list {
+                    let event = Event::WindowEvent {
+                        window_id: drop_window,
+                        event: WindowEvent::DroppedFile(path.clone()),
+                    };
+                    callback(&self.target, event);
+                }
+            }
+            self.dnd.reset();
         }
     }
 
