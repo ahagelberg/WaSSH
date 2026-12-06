@@ -28,6 +28,13 @@
   that do. The chat is told to delegate only work that needs several tool rounds, so a single
   read or diff is still done directly.
 
+### Changed
+
+- A chat in the agent's list is renamed by double-clicking its title, which no longer shows the
+  text cursor: a card is a control, not selectable text. A single click on the title leaves the
+  list up so the second one can open the field, and the rest of the card still opens the chat;
+  the card's **Rename** action does the same as before.
+
 ### Fixed
 
 - Compacting leaves the last exchange in the chat. The provider history carries notes,

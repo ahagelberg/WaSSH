@@ -4013,6 +4013,7 @@ fn chat_row(
     expanded: bool,
 ) -> ChatRowReply {
     let mut reply = ChatRowReply::default();
+    let mut title_rect = None;
     let mut note_rect = None;
     let mut stats_rect = None;
     let mut rename_rect = None;
@@ -4026,11 +4027,20 @@ fn chat_row(
             ui.set_min_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(chat.title)
-                            .size(CHAT_TITLE_TEXT_SIZE)
-                            .strong()
-                            .color(to_color32(palette.text)),
+                    // The title is the card's rename handle, not selectable text: a text
+                    // cursor over it promises a selection the card cannot give, and the
+                    // label's own sense would take the click the card needs.
+                    title_rect = Some(
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(chat.title)
+                                    .size(CHAT_TITLE_TEXT_SIZE)
+                                    .strong()
+                                    .color(to_color32(palette.text)),
+                            )
+                            .selectable(false),
+                        )
+                        .rect,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // A chat's numbers are one click away, on every chat that has any: a
@@ -4111,9 +4121,18 @@ fn chat_row(
     );
     // The card is clickable as a whole, which puts it above the note and the sub-agent cards
     // in the pointer order, so where the press landed decides what it meant.
-    let clicked = response.interact(egui::Sense::click()).clicked();
+    let card = response.interact(egui::Sense::click());
+    let clicked = card.clicked();
     let pointer = ui.ctx().input(|input| input.pointer.interact_pos());
     if let Some(pos) = pointer {
+        if title_rect.is_some_and(|rect| rect.contains(pos)) {
+            // A click on the title is the first half of a double click, so it must not open
+            // the chat: the second one has to land on the same title to rename it. egui
+            // counts two clicks that follow another one closely as the end of a triple
+            // click, which is what a title clicked just after the back button gets.
+            reply.rename = card.double_clicked() || card.triple_clicked();
+            return reply;
+        }
         let over_note = note_rect.is_some_and(|rect| rect.contains(pos));
         let over_stats = stats_rect.is_some_and(|rect| rect.contains(pos));
         let over_rename = rename_rect.is_some_and(|rect| rect.contains(pos));
@@ -11183,6 +11202,43 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_title_opens_its_field_on_a_double_click() {
+        let mut plugin = AiAgent::default();
+        plugin.generated_title = Some("First digest".to_owned());
+        plugin.agent.turns.push(Turn::User {
+            text: "first question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.chats.len(), 1, "the chat was filed");
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let title = rows
+            .iter()
+            .find(|(_, _, text)| text == "First digest")
+            .cloned()
+            .unwrap_or_else(|| panic!("the chat's title is missing: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(title.clone()));
+        assert_eq!(
+            plugin.view,
+            ChatView::List,
+            "the first click of a double click must leave the list up"
+        );
+        assert!(
+            plugin.renaming.is_none(),
+            "one click on the title opened the field"
+        );
+
+        frame(&mut plugin, &mut settings, &ctx, click(title));
+        let field = plugin.renaming.as_mut().expect("the title field opened");
+        assert_eq!(field.target, RenameTarget::Filed(plugin.chats[0].created));
+        assert_eq!(field.text, "First digest", "the field holds the old title");
+    }
+
+    #[test]
     fn the_open_chat_can_be_renamed_from_the_list() {
         // A run in flight keeps the chat live, so its rename starts from the pane's.
         let (mut plugin, worker) = busy_pane();
@@ -11305,7 +11361,13 @@ mod tests {
         assert!(live.0 < filed.0, "the open chat is not at the top: {rows:?}");
 
         // Opening it goes back into the conversation rather than filing a copy of it.
-        frame(&mut plugin, &mut settings, &ctx, click(live));
+        // Its title renames on a double click, so the click lands under it.
+        let stats = rows
+            .iter()
+            .find(|(_, _, text)| text.starts_with("2 turns"))
+            .cloned()
+            .unwrap_or_else(|| panic!("the open chat's stats line is missing: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(stats));
         assert_eq!(plugin.view, ChatView::Chat, "the row opens the open chat");
         assert_eq!(plugin.chats.len(), 1, "no copy was filed");
         assert_eq!(plugin.agent.turns.len(), 2, "the conversation is still here");
@@ -11357,12 +11419,17 @@ mod tests {
             rows.iter().any(|(_, _, text)| text == CHAT_LIST_HEADING),
             "the chat list is not shown: {rows:?}"
         );
-        let row = rows
+        assert!(
+            rows.iter().any(|(_, _, text)| text == "First digest"),
+            "the filed chat is not listed: {rows:?}"
+        );
+        // The title renames on a double click, so opening a chat is the rest of its card.
+        let stats = rows
             .iter()
-            .find(|(_, _, text)| text == "First digest")
+            .find(|(_, _, text)| text.starts_with("1 turn"))
             .cloned()
-            .unwrap_or_else(|| panic!("the filed chat is not listed: {rows:?}"));
-        frame(&mut plugin, &mut settings, &ctx, click(row));
+            .unwrap_or_else(|| panic!("the card has no stats line: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(stats));
         assert_eq!(plugin.view, ChatView::Chat, "a row opens its chat");
         assert_eq!(plugin.agent.turns.len(), 1, "the chat came back");
     }
