@@ -4,6 +4,9 @@
 
 ### Added
 
+- The AI agent's request to let a script run past its default time shows the program it asks
+  about, collapsed under the question the way the script card shows it, so the answer is given
+  with the code in sight.
 - A group's right-click menu offers **Add host…**, which opens the new-host dialog with the host
   already filed into that group.
 - A **Screens** panel lists the GNU Screen and tmux sessions on the session's host as cards, each

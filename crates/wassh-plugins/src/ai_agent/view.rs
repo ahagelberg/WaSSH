@@ -287,6 +287,8 @@ const SCRIPT_BADGE: &str = "Script";
 const SCRIPT_TAGS_MAX: usize = 3;
 /// Button that lets every later script in the session run past its default budget.
 const EXTENSION_ALWAYS_LABEL: &str = "Always allow this session";
+/// Collapsing header of the program on the card that asks for a longer run.
+const EXTENSION_SCRIPT_ID: &str = "ai-extension-script";
 /// Narrowest card that has room for the tags beside the count and the outcome.
 const SCRIPT_TAGS_MIN_WIDTH: f32 = 320.0;
 /// Header of the program in a script card.
@@ -4685,6 +4687,41 @@ fn script_card(ui: &mut Ui, palette: &Palette, state: ScriptCardState<'_>) -> bo
     stop
 }
 
+/// The program a `run_script` call carries, empty when it has none.
+fn script_of(arguments: &str) -> String {
+    serde_json::from_str(arguments)
+        .ok()
+        .and_then(|arguments: serde_json::Value| arguments["code"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The program a `run_script` call carries, one line until the user opens it.
+///
+/// Shared by the script card and the card that asks to run one longer, so the program reads
+/// the same in both.
+fn script_code(ui: &mut Ui, palette: &Palette, id: egui::Id, code: &str) {
+    let muted = to_color32(palette.text_muted);
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+        .show_header(ui, |ui| {
+            ui.label(
+                egui::RichText::new(SCRIPT_CODE_LABEL)
+                    .size(10.0)
+                    .color(muted),
+            );
+        })
+        .body(|ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(code)
+                        .size(SCRIPT_TEXT_SIZE)
+                        .monospace()
+                        .color(to_color32(palette.text_muted)),
+                )
+                .wrap(),
+            );
+        });
+}
+
 /// What an opened script card shows: the program, the calls it made, their result.
 fn script_card_body(
     ui: &mut Ui,
@@ -4696,29 +4733,8 @@ fn script_card_body(
     console: &str,
 ) {
     let muted = to_color32(palette.text_muted);
-    egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        ui.make_persistent_id(("ai-script-code", turn_index)),
-        false,
-    )
-    .show_header(ui, |ui| {
-        ui.label(
-            egui::RichText::new(SCRIPT_CODE_LABEL)
-                .size(10.0)
-                .color(muted),
-        );
-    })
-    .body(|ui| {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(code)
-                    .size(SCRIPT_TEXT_SIZE)
-                    .monospace()
-                    .color(to_color32(palette.text_muted)),
-            )
-            .wrap(),
-        );
-    });
+    let code_id = ui.make_persistent_id(("ai-script-code", turn_index));
+    script_code(ui, palette, code_id, code);
     for (call_index, row) in calls.iter().enumerate() {
         let (mark, mark_colour) = if row.failed {
             (SCRIPT_FAILED_MARK, to_color32(palette.danger))
@@ -5121,8 +5137,8 @@ struct Prompts {
     approval: Option<(String, Vec<ApprovalScope>, String)>,
     /// Capability card: the label, the tool it belongs to, and why it asked.
     allowing: Option<(String, Option<String>, String)>,
-    /// Extension card: the seconds a script asked to run for.
-    extending: Option<u64>,
+    /// Extension card: the seconds a script asked to run for, and the program it wants to run.
+    extending: Option<(u64, String)>,
     /// Question card: the call id and the questions.
     asking: Option<(String, Vec<AgentQuestion>)>,
     /// Sudo card: the command and why it needs root.
@@ -5154,7 +5170,9 @@ impl Prompts {
                 _ => None,
             },
             extending: match &agent.phase {
-                Some(Phase::Extending { seconds, .. }) => Some(*seconds),
+                Some(Phase::Extending { call, seconds, .. }) => {
+                    Some((*seconds, script_of(&call.arguments)))
+                }
                 _ => None,
             },
             asking: match &agent.phase {
@@ -5376,7 +5394,7 @@ impl AiAgent {
         }
 
         // The extension card: a script asked for more run time than the default.
-        if let Some(seconds) = prompts.extending {
+        if let Some((seconds, code)) = &prompts.extending {
             prompt_card(
                 ui,
                 palette,
@@ -5400,6 +5418,10 @@ script normally stops after {} seconds of JavaScript.",
                         )
                         .wrap(),
                     );
+                    // The program the answer is about, one line until the user opens it.
+                    if !code.is_empty() {
+                        script_code(ui, palette, egui::Id::unique(EXTENSION_SCRIPT_ID), code);
+                    }
                 },
                 |ui| {
                     prompt_action_row(ui, "extension-now", |ui| {
@@ -8170,6 +8192,44 @@ mod tests {
         assert!(
             texts.contains(&EXTENSION_ALWAYS_LABEL),
             "the card offers no session-wide answer: {texts:?}"
+        );
+        assert!(
+            texts.contains(&SCRIPT_CODE_LABEL),
+            "the card does not show the script it is about: {texts:?}"
+        );
+        assert!(
+            !texts.contains(&"return 1;"),
+            "the script is open on a card that has not asked: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_extension_card_opens_the_script_it_asks_about() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.phase = Some(Phase::Extending {
+            call: super::super::protocol::ApiToolCall {
+                id: "c1".to_owned(),
+                name: super::super::protocol::TOOL_RUN_SCRIPT.to_owned(),
+                arguments: r#"{"code":"await tools.run_command({command: \"uptime\"});","timeoutSeconds":120}"#.to_owned(),
+            },
+            turn: 0,
+            seconds: 120,
+            background: false,
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            &ctx,
+            egui::Id::unique(EXTENSION_SCRIPT_ID),
+            false,
+        );
+        state.set_open(true);
+        state.store(&ctx);
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter().any(|(_, _, text)| text.contains("run_command")),
+            "the opened script is missing: {rows:?}"
         );
     }
 
