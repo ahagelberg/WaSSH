@@ -318,7 +318,7 @@ pub trait DockContent {
     fn pane_title(&self, plugin_id: &str) -> String;
 
     /// Optional state line painted at the right of the pane header.
-    fn pane_status(&self, _plugin_id: &str) -> Option<(&str, HeaderHealth)> {
+    fn pane_status(&self, _plugin_id: &str) -> Option<(String, HeaderHealth)> {
         None
     }
 
@@ -818,7 +818,7 @@ fn draw_pane(ui: &mut Ui, pen: &mut Pen<'_>, plugin_id: &str, rect: Rect) {
     if let Some((text, health)) = content.pane_status(plugin_id) {
         let galley = truncating_galley(
             ui,
-            text,
+            &text,
             10.5,
             to_color32(palette.text_muted),
             header.width() * 0.55,
@@ -947,8 +947,8 @@ mod tests {
             "Files".to_owned()
         }
 
-        fn pane_status(&self, _plugin_id: &str) -> Option<(&str, HeaderHealth)> {
-            self.status.as_ref().map(|(text, health)| (text.as_str(), *health))
+        fn pane_status(&self, _plugin_id: &str) -> Option<(String, HeaderHealth)> {
+            self.status.clone()
         }
 
         fn pane_header_action(&self, _plugin_id: &str) -> Option<HeaderAction> {

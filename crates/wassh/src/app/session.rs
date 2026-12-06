@@ -47,7 +47,7 @@ pub struct Secrets {
 }
 
 /// One plugin pane in a tab: its instance plus the data it persists.
-struct PluginPane {
+pub(crate) struct PluginPane {
     id: PluginId,
     plugin: Box<dyn Plugin>,
     data: PluginData,
@@ -56,6 +56,17 @@ struct PluginPane {
     /// App-wide settings the pane changed while drawing.
     app_writes: Vec<(String, serde_json::Value)>,
 }
+
+/// The panes of one host, shared by every tab on it.
+///
+/// Plugin data is filed per host and a pane writes its whole document, so two tabs running
+/// their own instances would each write the other's chats away. The tabs on a host hold one
+/// set instead: one instance, one document, whichever tab is on screen.
+pub(crate) type PaneSet = Rc<RefCell<Vec<PluginPane>>>;
+
+/// A handle on a host's pane set, so the window can find the one a tab belongs to without
+/// keeping the panes alive after the last tab on the host is gone.
+pub(crate) type PaneSetWeak = std::rc::Weak<RefCell<Vec<PluginPane>>>;
 
 /// A pane's stored data, and which of it is not the pane's own.
 ///
@@ -396,8 +407,9 @@ pub struct SessionEntry {
     suppress_close: bool,
     /// Which plugin panes this tab shows, and where.
     pub layout: TabPluginLayout,
-    /// Live plugin instances, created on demand and kept for the tab's lifetime.
-    panes: Vec<PluginPane>,
+    /// Live plugin instances, created on demand and kept for the host's lifetime: the tabs
+    /// on one host share them, so they write one plugin document rather than one each.
+    panes: PaneSet,
     /// Toasts the panes raised while they were drawn, waiting for the window to show them.
     plugin_toasts: Vec<(wassh_ui::widgets::ToastKind, String)>,
     /// Host-level plugin values this tab changed in Session settings.
@@ -565,7 +577,7 @@ impl SessionEntry {
             login: None,
             suppress_close: false,
             layout: TabPluginLayout::empty(),
-            panes: Vec::new(),
+            panes: Rc::new(RefCell::new(Vec::new())),
             plugin_toasts: Vec::new(),
             plugin_overrides: wassh_core::PluginSettings::new(),
             plugin_secret_overrides: std::collections::BTreeMap::new(),
@@ -1555,25 +1567,40 @@ impl SessionEntry {
     }
 
     /// Scope this tab's plugin data is filed under: the saved host, or the tab itself.
-    fn plugin_scope(&self) -> String {
+    pub(crate) fn plugin_scope(&self) -> String {
         self.host_id
             .clone()
             .unwrap_or_else(|| format!("tab:{}", self.id))
     }
 
+    /// Work on the panes of `host` rather than a set of this tab's own.
+    ///
+    /// The window calls this as a tab is opened: a second tab on a host the user is already
+    /// on takes the same panes, so the two cannot write each other's chats away.
+    pub(crate) fn share_panes(&mut self, panes: PaneSet) {
+        self.panes = panes;
+    }
+
+    /// Whether the two tabs work on the same pane set.
+    #[cfg(test)]
+    pub(crate) fn shares_panes_with(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.panes, &other.panes)
+    }
+
     /// Ensure a plugin instance exists for `id` and return its index.
     fn ensure_pane(&mut self, id: PluginId) -> usize {
-        if let Some(slot) = self.panes.iter().position(|pane| pane.id == id) {
+        let mut panes = self.panes.borrow_mut();
+        if let Some(slot) = panes.iter().position(|pane| pane.id == id) {
             return slot;
         }
-        self.panes.push(PluginPane {
+        panes.push(PluginPane {
             id,
             plugin: wassh_plugins::create(id),
             data: PluginData::default(),
             secret_writes: Vec::new(),
             app_writes: Vec::new(),
         });
-        self.panes.len() - 1
+        panes.len() - 1
     }
 
     /// Load a pane's stored data the first time it is drawn.
@@ -1584,7 +1611,8 @@ impl SessionEntry {
         values: &PluginValues,
     ) {
         let scope = self.plugin_scope();
-        let Some(pane) = self.panes.get_mut(slot) else {
+        let mut panes = self.panes.borrow_mut();
+        let Some(pane) = panes.get_mut(slot) else {
             return;
         };
         if pane.data.loaded {
@@ -1645,7 +1673,7 @@ impl SessionEntry {
     /// asked for the stored value to be forgotten.
     pub fn take_dirty_plugin_secrets(&mut self) -> Vec<(PluginId, String, Option<String>)> {
         let mut writes = Vec::new();
-        for pane in &mut self.panes {
+        for pane in self.panes.borrow_mut().iter_mut() {
             for (field, value) in std::mem::take(&mut pane.secret_writes) {
                 writes.push((pane.id, field, value));
             }
@@ -1656,7 +1684,7 @@ impl SessionEntry {
     /// App-wide plugin settings the panes changed since the last call.
     pub fn take_dirty_app_settings(&mut self) -> Vec<(PluginId, String, serde_json::Value)> {
         let mut writes = Vec::new();
-        for pane in &mut self.panes {
+        for pane in self.panes.borrow_mut().iter_mut() {
             for (key, value) in std::mem::take(&mut pane.app_writes) {
                 writes.push((pane.id, key, value));
             }
@@ -1672,18 +1700,21 @@ impl SessionEntry {
     }
 
     /// State line a plugin pane wants in its header, if any.
-    pub fn plugin_status(&self, plugin_id: &str) -> Option<(&str, HeaderHealth)> {
+    pub fn plugin_status(&self, plugin_id: &str) -> Option<(String, HeaderHealth)> {
         let id = PluginId::parse(plugin_id)?;
         self.panes
+            .borrow()
             .iter()
             .find(|pane| pane.id == id)
             .and_then(|pane| pane.plugin.header_status())
+            .map(|(text, health)| (text.to_owned(), health))
     }
 
     /// Button a plugin pane wants in its header, if any.
     pub fn plugin_header_action(&self, plugin_id: &str) -> Option<wassh_plugins::HeaderButton> {
         let id = PluginId::parse(plugin_id)?;
         self.panes
+            .borrow()
             .iter()
             .find(|pane| pane.id == id)
             .and_then(|pane| pane.plugin.header_action())
@@ -1694,7 +1725,7 @@ impl SessionEntry {
         let Some(id) = PluginId::parse(plugin_id) else {
             return;
         };
-        if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) {
+        if let Some(pane) = self.panes.borrow_mut().iter_mut().find(|pane| pane.id == id) {
             pane.plugin.header_action_clicked();
         }
     }
@@ -1721,10 +1752,13 @@ impl SessionEntry {
         let status = self.status;
         // The pane is lent out so the session itself can serve remote file requests while
         // the plugin draws.
-        if slot >= self.panes.len() {
-            return;
-        }
-        let mut pane = self.panes.swap_remove(slot);
+        let mut pane = {
+            let mut panes = self.panes.borrow_mut();
+            if slot >= panes.len() {
+                return;
+            }
+            panes.swap_remove(slot)
+        };
         let events = std::sync::Arc::clone(&self.status_history);
         let secrets = values.secrets.get(id.as_str()).unwrap_or(&NO_SECRETS);
         let remote: Option<Rc<RefCell<dyn wassh_plugins::RemoteHosts>>> =
@@ -1771,7 +1805,7 @@ impl SessionEntry {
         }
         let toasts = pane.plugin.take_toasts();
         self.plugin_toasts.extend(toasts);
-        self.panes.push(pane);
+        self.panes.borrow_mut().push(pane);
         // A macro or plugin action types into the shell as if the user had.
         if !typed.is_empty() {
             self.send(&typed);
@@ -1819,7 +1853,12 @@ impl SessionEntry {
     /// refreshed in Options would otherwise be overwritten on the next frame.
     /// It counts as supplied by the dialogs, so it stays out of the pane's file.
     pub fn adopt_app_setting(&mut self, id: PluginId, key: &str, value: serde_json::Value) {
-        for pane in self.panes.iter_mut().filter(|pane| pane.id == id) {
+        for pane in self
+            .panes
+            .borrow_mut()
+            .iter_mut()
+            .filter(|pane| pane.id == id)
+        {
             pane.data.adopt(key, value.clone());
         }
     }
@@ -1859,7 +1898,13 @@ impl SessionEntry {
             self.load_pane_data(slot, store, values);
             // Lent out so a pane is served this session's tools while it works: a chat in a
             // tab nobody is looking at still runs its commands on its own host.
-            let mut pane = self.panes.swap_remove(slot);
+            let mut pane = {
+                let mut panes = self.panes.borrow_mut();
+                if slot >= panes.len() {
+                    continue;
+                }
+                panes.swap_remove(slot)
+            };
             let secrets = values.secrets.get(id.as_str()).unwrap_or(&NO_SECRETS);
             let mut context = PluginContext {
                 palette,
@@ -1885,7 +1930,8 @@ impl SessionEntry {
                 after = Some(after.map_or(asked, |best| best.min(asked)));
             }
             pane.data.wrote(wrote);
-            pane.secret_writes.extend(writes);            self.panes.push(pane);
+            pane.secret_writes.extend(writes);
+            self.panes.borrow_mut().push(pane);
         }
         after
     }
@@ -1895,15 +1941,16 @@ impl SessionEntry {
     /// The host polls those panes on every frame, whatever tab is on screen, so a run in a
     /// background tab is not left waiting for the user to come back to it.
     pub fn plugins_ticking(&self) -> bool {
-        self.panes.iter().any(|pane| pane.plugin.ticking())
+        self.panes.borrow().iter().any(|pane| pane.plugin.ticking())
     }
 
     /// Panes whose data changed since the last save, ready to be written.
     pub fn take_dirty_plugins(
         &mut self,
-    ) -> Vec<(PluginId, String, serde_json::Map<String, serde_json::Value>)> {        let scope = self.plugin_scope();
+    ) -> Vec<(PluginId, String, serde_json::Map<String, serde_json::Value>)> {
+        let scope = self.plugin_scope();
         let mut dirty = Vec::new();
-        for pane in &mut self.panes {
+        for pane in self.panes.borrow_mut().iter_mut() {
             if let Some(payload) = pane.data.take_changes() {
                 dirty.push((pane.id, scope.clone(), payload));
             }
@@ -1916,7 +1963,7 @@ impl SessionEntry {
     /// The pane's own values stay in memory; only the values the settings dialogs own are
     /// taken away and laid over them again on the next draw.
     pub fn reload_pane_settings(&mut self) {
-        for pane in &mut self.panes {
+        for pane in self.panes.borrow_mut().iter_mut() {
             pane.data.refresh = pane.data.loaded;
         }
     }
@@ -4168,6 +4215,7 @@ mod tests {
     fn connection_log(entry: &SessionEntry) -> Vec<serde_json::Value> {
         entry
             .panes
+            .borrow()
             .iter()
             .find(|pane| pane.id == wassh_plugins::PluginId::ConnectionLogger)
             .and_then(|pane| {
@@ -4218,7 +4266,7 @@ mod tests {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let had_session = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        entry.panes.push(PluginPane {
+        entry.panes.borrow_mut().push(PluginPane {
             id: PluginId::ConnectionLogger,
             plugin: Box::new(BusyPane {
                 polls: Arc::clone(&polls),
@@ -5261,14 +5309,14 @@ mod tests {
         first.host_id = Some("first".to_owned());
         let slot = first.ensure_pane(PluginId::Scratchpad);
         first.load_pane_data(slot, Some(&config), &PluginValues::default());
-        assert_eq!(first.panes[slot].data.values["text"], "legacy notes");
+        assert_eq!(first.panes.borrow()[slot].data.values["text"], "legacy notes");
         assert_eq!(config.plugin_data("scratchpad", Some("first")).unwrap().unwrap()["text"], "legacy notes");
         assert_eq!(config.plugin_data("scratchpad", None).unwrap(), Some(serde_json::Value::Null));
         let mut second = password_entry();
         second.host_id = Some("second".to_owned());
         let slot = second.ensure_pane(PluginId::Scratchpad);
         second.load_pane_data(slot, Some(&config), &PluginValues::default());
-        assert!(!second.panes[slot].data.values.contains_key("text"));
+        assert!(!second.panes.borrow()[slot].data.values.contains_key("text"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5285,13 +5333,40 @@ mod tests {
     }
 
     #[test]
+    fn tabs_on_one_host_work_one_pane_set() {
+        let mut first = password_entry();
+        first.host_id = Some("host-1".to_owned());
+        let mut second = password_entry();
+        second.host_id = Some("host-1".to_owned());
+        second.share_panes(Rc::clone(&first.panes));
+        assert!(first.shares_panes_with(&second));
+
+        // What one tab draws, the other sees, and the document is written once.
+        let slot = first.ensure_pane(PluginId::Scratchpad);
+        first.load_pane_data(slot, None, &PluginValues::default());
+        first.panes.borrow_mut()[slot]
+            .data
+            .set(wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY, serde_json::json!("hi"));
+        assert_eq!(
+            second.panes.borrow()[slot].data.values[wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY],
+            serde_json::json!("hi"),
+            "the other tab on the host did not see the write"
+        );
+        assert_eq!(first.take_dirty_plugins().len(), 1);
+        assert!(
+            second.take_dirty_plugins().is_empty(),
+            "the same document was reported twice"
+        );
+    }
+
+    #[test]
     fn changed_plugin_data_is_reported_once() {
         let mut entry = password_entry();
         let slot = entry.ensure_pane(wassh_plugins::PluginId::Scratchpad);
         entry.load_pane_data(slot, None, &PluginValues::default());
         assert!(entry.take_dirty_plugins().is_empty(), "no edits yet");
 
-        entry.panes[slot].data.set(
+        entry.panes.borrow_mut()[slot].data.set(
             wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY,
             serde_json::json!("keep me"),
         );
@@ -5380,9 +5455,11 @@ mod tests {
         );
         let slot = entry.ensure_pane(wassh_plugins::PluginId::ConnectionLogger);
         entry.load_pane_data(slot, None, &values);
-        let settings = &entry.panes[slot].data.values;
+        let panes = entry.panes.borrow();
+        let settings = &panes[slot].data.values;
         assert_eq!(settings["enabled"], serde_json::json!(false));
         assert_eq!(settings["maxEntries"], serde_json::json!(25));
+        drop(panes);
         // Those values belong to the dialog, so loading them is not an edit.
         assert!(entry.take_dirty_plugins().is_empty());
     }
@@ -5405,12 +5482,13 @@ mod tests {
             )]),
         );
         entry.load_pane_data(slot, None, &values);
-        let providers = entry.panes[slot].data.values
-            [wassh_plugins::ai_agent::PROVIDERS_KEY]
+        let panes = entry.panes.borrow();
+        let providers = panes[slot].data.values[wassh_plugins::ai_agent::PROVIDERS_KEY]
             .as_array()
             .expect("the pane got the configured providers");
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0]["id"], serde_json::json!("ollama"));
+        drop(panes);
         // Loading what the dialog owns is not a pane edit.
         assert!(entry.take_dirty_plugins().is_empty());
     }
@@ -5424,7 +5502,7 @@ mod tests {
         // A refreshed provider list comes back from the host as an app value.
         let providers = serde_json::json!([{ "id": "one", "models": ["a"] }]);
         entry.adopt_app_setting(wassh_plugins::PluginId::AiAgent, "providers", providers.clone());
-        assert_eq!(entry.panes[slot].data.values["providers"], providers);
+        assert_eq!(entry.panes.borrow()[slot].data.values["providers"], providers);
         assert!(
             entry.take_dirty_plugins().is_empty(),
             "adopting an app value is not an edit of the pane's own data"
@@ -5447,12 +5525,12 @@ mod tests {
         let slot = entry.ensure_pane(wassh_plugins::PluginId::DockerManager);
         entry.load_pane_data(slot, None, &values);
         assert_eq!(
-            entry.panes[slot].data.values["confirmDestructive"],
+            entry.panes.borrow()[slot].data.values["confirmDestructive"],
             serde_json::json!(false)
         );
 
         // The pane writes something of its own: only that is persisted.
-        entry.panes[slot]
+        entry.panes.borrow_mut()[slot]
             .data
             .set("note", serde_json::json!("hello"));
         let dirty = entry.take_dirty_plugins();
@@ -5470,7 +5548,7 @@ mod tests {
         let mut entry = password_entry();
         let slot = entry.ensure_pane(wassh_plugins::PluginId::ConnectionLogger);
         entry.load_pane_data(slot, None, &PluginValues::default());
-        assert_eq!(entry.panes[slot].data.values["maxEntries"], serde_json::json!(500));
+        assert_eq!(entry.panes.borrow()[slot].data.values["maxEntries"], serde_json::json!(500));
 
         let mut values = PluginValues::default();
         values.host.insert(
@@ -5479,7 +5557,7 @@ mod tests {
         );
         entry.reload_pane_settings();
         entry.load_pane_data(slot, None, &values);
-        assert_eq!(entry.panes[slot].data.values["maxEntries"], serde_json::json!(10));
+        assert_eq!(entry.panes.borrow()[slot].data.values["maxEntries"], serde_json::json!(10));
     }
 
     #[test]

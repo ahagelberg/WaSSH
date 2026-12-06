@@ -11481,6 +11481,158 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_started_from_the_list_survives_switching_to_another_one() {
+        const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                            data: [DONE]\n\n";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, _requests) = provider(CHAT, MODELS);
+        let mut settings: serde_json::Map<String, Value> = [(
+            PROVIDERS_KEY.to_owned(),
+            json!([{ "id": "local", "name": "Local", "protocol": "openai",
+                     "baseUrl": base_url, "models": ["test-model"] }]),
+        )]
+        .into_iter()
+        .collect();
+        let mut plugin = AiAgent::default();
+        plugin.agent.turns.push(Turn::User {
+            text: "earlier question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        plugin.generated_title = Some("Earlier digest".to_owned());
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::List);
+
+        plugin.draft = "hello".to_owned();
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let send = rows
+            .iter()
+            .find(|(_, _, text)| text == "Send")
+            .cloned()
+            .expect("the list has a composer");
+        frame(&mut plugin, &mut settings, &ctx, click(send));
+        assert_eq!(plugin.view, ChatView::Chat, "the new chat is entered");
+
+        // Leaving it for the old chat must keep the new one in the list.
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::List);
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let old = rows
+            .iter()
+            .find(|(_, _, text)| text.starts_with("1 turn"))
+            .cloned()
+            .unwrap_or_else(|| panic!("the old chat is not listed: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(old));
+        assert_eq!(plugin.view, ChatView::Chat, "the old chat opened");
+
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert_eq!(
+            plugin.chats.len(),
+            2,
+            "a chat was lost: {:?}",
+            plugin
+                .chats
+                .iter()
+                .map(|chat| chat.title.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            settings[CONVERSATION_KEY]["chats"].as_array().map(Vec::len),
+            Some(2),
+            "the saved document lost the new chat: {:?}",
+            settings[CONVERSATION_KEY]["chats"]
+        );
+        assert!(
+            rows.iter().any(|(_, _, text)| text.starts_with("2 turns")),
+            "the new chat left the list: {rows:?}"
+        );
+        // And it opens back up with its own conversation.
+        let new = rows
+            .iter()
+            .find(|(_, _, text)| text.starts_with("2 turns"))
+            .cloned()
+            .expect("the new chat's card");
+        frame(&mut plugin, &mut settings, &ctx, click(new));
+        assert_eq!(plugin.view, ChatView::Chat, "the new chat opens");
+        assert!(
+            plugin
+                .agent
+                .turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User { text, .. } if text == "hello")),
+            "the new chat came back without its prompt: {:?}",
+            plugin.agent.turns
+        );
+    }
+
+    #[test]
+    fn a_new_chat_still_running_is_kept_when_another_one_is_opened() {
+        let (mut plugin, worker) = busy_pane();
+        plugin.generated_title = Some("Open digest".to_owned());
+        plugin.chats.push(StoredChat {
+            title: "Filed digest".to_owned(),
+            created: 10,
+            title_prompt: None,
+            title_job: None,
+            turns: vec![Turn::User {
+                text: "older question".to_owned(),
+                meta: UserMeta::default(),
+            }],
+            history: Vec::new(),
+            subagents: Vec::new(),
+            cwd: "/srv".to_owned(),
+            model: "test-model".to_owned(),
+            provider: "local".to_owned(),
+            compacted: Vec::new(),
+            loaded: Loaded::default(),
+            plan: false,
+            usage: Default::default(),
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::List, "back leaves the chat");
+        assert_eq!(plugin.chats.len(), 1, "the run kept the chat open");
+
+        // Opening the filed chat while the open one still runs sets it aside.
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let filed = rows
+            .iter()
+            .find(|(_, _, text)| text.starts_with("1 turn"))
+            .cloned()
+            .unwrap_or_else(|| panic!("the filed chat is not listed: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(filed));
+        assert_eq!(plugin.view, ChatView::Chat, "the filed chat opened");
+        assert_eq!(
+            plugin.chats.len(),
+            1,
+            "the running chat took the opened chat's place: {:?}",
+            plugin
+                .chats
+                .iter()
+                .map(|chat| chat.title.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(plugin.chats[0].title, "Open digest", "the running chat is kept");
+
+        // Going back lists both.
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter().any(|(_, _, text)| text == "Open digest"),
+            "the running chat left the list: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|(_, _, text)| text == "Filed digest"),
+            "the opened chat left the list: {rows:?}"
+        );
+        drop(worker);
+    }
+
+    #[test]
     fn the_header_starts_a_new_chat_from_the_chat_and_from_the_list() {
         let mut plugin = AiAgent::default();
         plugin.agent.turns.push(Turn::User {

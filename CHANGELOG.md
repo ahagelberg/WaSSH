@@ -37,6 +37,12 @@
 
 ### Fixed
 
+- A chat no longer vanishes when two tabs are open on the same host. Each tab ran its own
+  copy of a pane's plugins, but plugin data is filed per host, so every tab wrote the same
+  document — the tab that saved last (one with an agent working, say) wrote the other tab's
+  chat list away, and the lost chat was gone for good on the next load. The tabs on a host
+  now work one shared set of panes: one chat list, one document, and a run keeps going in a
+  tab nobody is looking at.
 - Compacting leaves the last exchange in the chat. The provider history carries notes,
   sub-agent reports and pictures as user messages while the transcript only drew the
   prompts, and the fold counted every user message; the visible turns were then trimmed one

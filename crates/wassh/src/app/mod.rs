@@ -42,8 +42,8 @@ use self::dialogs::{
 };
 use self::quick_connect::{QuickAction, QuickForm, quick_connect};
 use self::session::{
-    PluginValues, Secrets, SessionEntry, SshOpen, jump_chain, login_required, open_host_sessions,
-    resolve_auth,
+    PaneSet, PaneSetWeak, PluginValues, Secrets, SessionEntry, SshOpen, jump_chain,
+    login_required, open_host_sessions, resolve_auth,
 };
 
 /// How long the window must stay put before its geometry is written to `settings.json`.
@@ -180,6 +180,11 @@ pub struct Shell {
     palette: Palette,
     sessions: Vec<SessionEntry>,
     active: Option<usize>,
+    /// The panes of each host, shared by the tabs on it.
+    ///
+    /// Plugin data is filed per host and a pane saves its whole document, so a tab with a
+    /// set of its own would write the chats of the host's other tabs away.
+    host_panes: std::collections::BTreeMap<String, PaneSetWeak>,
     sidebar: wassh_ui::SidebarState,
     tabs: wassh_ui::TabBarState,
     menu: MenuState,
@@ -622,6 +627,7 @@ impl Shell {
             palette,
             sessions: Vec::new(),
             active: None,
+            host_panes: std::collections::BTreeMap::new(),
             sidebar,
             tabs: wassh_ui::TabBarState::new(),
             menu: MenuState::new(),
@@ -781,13 +787,7 @@ impl Shell {
                     self.last_terminal_size,
                     connection,
                 );
-                self.sessions.push(entry);
-                if let (Some(session), Some(layout)) =
-                    (self.sessions.last_mut(), layout.clone())
-                {
-                    session.restore_layout(layout);
-                }
-                self.active = Some(self.sessions.len() - 1);
+                self.restore_session_entry(entry, layout);
             }
             ConnectionType::Ssh => {
                 let (jumps, jump_error) = match jump_chain(
@@ -833,13 +833,7 @@ impl Shell {
                         open,
                     )
                 };
-                self.sessions.push(entry);
-                if let (Some(session), Some(layout)) =
-                    (self.sessions.last_mut(), layout.clone())
-                {
-                    session.restore_layout(layout);
-                }
-                self.active = Some(self.sessions.len() - 1);
+                self.restore_session_entry(entry, layout);
             }
             ConnectionType::Telnet => {
                 let entry = SessionEntry::new_telnet(
@@ -851,13 +845,7 @@ impl Shell {
                     connection,
                     host_id,
                 );
-                self.sessions.push(entry);
-                if let (Some(session), Some(layout)) =
-                    (self.sessions.last_mut(), layout.clone())
-                {
-                    session.restore_layout(layout);
-                }
-                self.active = Some(self.sessions.len() - 1);
+                self.restore_session_entry(entry, layout);
             }
             ConnectionType::Serial => {
                 let entry = SessionEntry::new_serial(
@@ -868,13 +856,7 @@ impl Shell {
                     connection,
                     host_id,
                 );
-                self.sessions.push(entry);
-                if let (Some(session), Some(layout)) =
-                    (self.sessions.last_mut(), layout.clone())
-                {
-                    session.restore_layout(layout);
-                }
-                self.active = Some(self.sessions.len() - 1);
+                self.restore_session_entry(entry, layout);
             }
         }
     }
@@ -1076,12 +1058,46 @@ impl Shell {
         self.push_session(entry);
     }
 
-    fn push_session(&mut self, entry: SessionEntry) {
+    fn push_session(&mut self, mut entry: SessionEntry) {
+        self.share_host_panes(&mut entry);
         self.sessions.push(entry);
         self.active = Some(self.sessions.len() - 1);
         self.zoom = 0.0;
         self.apply_zoom();
         self.persist_tabs();
+    }
+
+    /// Put a tab restored from the last run on its host's panes and dock its plugins.
+    fn restore_session_entry(
+        &mut self,
+        mut entry: SessionEntry,
+        layout: Option<wassh_core::TabPluginLayout>,
+    ) {
+        self.share_host_panes(&mut entry);
+        self.sessions.push(entry);
+        if let (Some(session), Some(layout)) = (self.sessions.last_mut(), layout) {
+            session.restore_layout(layout);
+        }
+        self.active = Some(self.sessions.len() - 1);
+    }
+
+    /// Hand `entry` the panes the tabs already on its host use, or a new set for it.
+    ///
+    /// Two tabs on one host write the same plugin document, so they have to be one set of
+    /// panes: a set each would save its chats over the other's.
+    fn share_host_panes(&mut self, entry: &mut SessionEntry) {
+        let scope = entry.plugin_scope();
+        let panes = match self.host_panes.get(&scope).and_then(PaneSetWeak::upgrade) {
+            Some(panes) => panes,
+            None => {
+                // A host the last tab has left is forgotten, so reopening it starts clean.
+                self.host_panes.retain(|_, weak| weak.strong_count() > 0);
+                let panes: PaneSet = Rc::new(RefCell::new(Vec::new()));
+                self.host_panes.insert(scope, Rc::downgrade(&panes));
+                panes
+            }
+        };
+        entry.share_panes(panes);
     }
 
     fn close(&mut self, index: usize) {
@@ -2126,10 +2142,19 @@ impl Shell {
         let term_type = self.settings.term_type.clone();
         let mut results = Vec::with_capacity(self.sessions.len());
         let mut changed = Vec::new();
+        // The tabs on one host share their panes, so one of them works them for all of them:
+        // polling each tab would run every pane once per tab and save the same document over
+        // and over.
+        let mut polled: Vec<String> = Vec::new();
         for (index, session) in self.sessions.iter_mut().enumerate() {
             results.push((index, session.pump(&term_type)));
-            if session.take_plugin_dirty() || session.plugins_ticking() {
-                changed.push(index);
+            let dirty = session.take_plugin_dirty();
+            if dirty || session.plugins_ticking() {
+                let scope = session.plugin_scope();
+                if !polled.contains(&scope) {
+                    polled.push(scope);
+                    changed.push(index);
+                }
             }
             // Collect any finished remote-file or monitoring requests.
             session.poll_files();
@@ -3895,7 +3920,7 @@ impl wassh_ui::DockContent for SessionPanes<'_> {
         self.session.plugin_title(plugin_id)
     }
 
-    fn pane_status(&self, plugin_id: &str) -> Option<(&str, wassh_ui::dock::HeaderHealth)> {
+    fn pane_status(&self, plugin_id: &str) -> Option<(String, wassh_ui::dock::HeaderHealth)> {
         self.session.plugin_status(plugin_id)
     }
 
@@ -5378,6 +5403,34 @@ mod tests {
         shell.settings.session_style_defaults.font_size = 30;
         shell.save_settings();
         assert_eq!(shell.sessions[0].view.font_size, 9.0);
+    }
+
+    #[test]
+    fn the_tabs_on_one_host_work_one_set_of_plugin_panes() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        let entry = |shell: &Shell, id: &str, host: &str| {
+            let mut entry = crate::app::session::SessionEntry::new_local(
+                id,
+                &shell.palette,
+                &shell.settings.session_style_defaults,
+                "xterm-256color",
+                TerminalSize::new(80, 24),
+                shell.local_params(),
+            );
+            entry.host_id = Some(host.to_owned());
+            entry
+        };
+        shell.push_session(entry(&shell, "tab-a", "h1"));
+        shell.push_session(entry(&shell, "tab-b", "h1"));
+        shell.push_session(entry(&shell, "tab-c", "h2"));
+        assert!(
+            shell.sessions[0].shares_panes_with(&shell.sessions[1]),
+            "two tabs on one host would each save the other's chats away"
+        );
+        assert!(
+            !shell.sessions[0].shares_panes_with(&shell.sessions[2]),
+            "another host must keep its own panes"
+        );
     }
 
     #[test]
