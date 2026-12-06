@@ -5709,13 +5709,23 @@ task needs to load it, or call it from inside run_script with `await tools.{name
 
     /// Where the conversation splits when it is compacted: the message the tail starts at.
     ///
-    /// The tail begins with a user message, so no tool result is left without the call it
-    /// answers, and the last `keep` messages are never folded.
+    /// The tail begins with a prompt the transcript shows, so no tool result is left
+    /// without the call it answers, no note takes the place of the last exchange, and the
+    /// last `keep` messages are never folded.
     pub fn compact_split(&self, keep: usize) -> Option<usize> {
         let last = self.history.len().checked_sub(keep)?;
-        (1..=last)
-            .rev()
-            .find(|index| matches!(self.history[*index], ApiMessage::User { .. }))
+        (1..=last).rev().find(|index| match &self.history[*index] {
+            ApiMessage::User { content, .. } => self.is_drawn_prompt(content),
+            _ => false,
+        })
+    }
+
+    /// Whether a user message is a prompt the transcript shows, rather than a note, a
+    /// report or a picture that only the provider reads as one.
+    fn is_drawn_prompt(&self, content: &str) -> bool {
+        self.turns
+            .iter()
+            .any(|turn| matches!(turn, Turn::User { text, .. } if text == content))
     }
 
     /// The part of the conversation folding takes out, as text for the summariser.
@@ -5748,18 +5758,25 @@ task needs to load it, or call it from inside run_script with `await tools.{name
     /// Fold the conversation up to `cut` into `summary`, returning the turns dropped.
     ///
     /// The transcript loses the turns folded with it, so the two stay one user turn per
-    /// user message; the summary itself travels in the system prompt.
+    /// prompt; the summary itself travels in the system prompt.
     pub fn fold(&mut self, cut: usize, summary: &str) -> usize {
-        let users = self.history[..cut]
+        // The transcript keeps the turns from the prompt the tail starts at. The provider
+        // history also carries notes, reports and pictures as user messages, which the
+        // pane never drew as a prompt, so only the folded messages the transcript shows
+        // are counted here: counting all of them drops the exchange the tail keeps.
+        let folded_prompts = self.history[..cut]
             .iter()
-            .filter(|message| matches!(message, ApiMessage::User { .. }))
+            .filter(|message| match message {
+                ApiMessage::User { content, .. } => self.is_drawn_prompt(content),
+                _ => false,
+            })
             .count();
         let turns = self
             .turns
             .iter()
             .enumerate()
             .filter(|(_, turn)| matches!(turn, Turn::User { .. }))
-            .nth(users)
+            .nth(folded_prompts)
             .map_or(self.turns.len(), |(index, _)| index);
         self.history.drain(..cut);
         self.turns.drain(..turns);
@@ -8058,16 +8075,26 @@ mod tests {
     fn a_second_compaction_appends_a_section_instead_of_rewriting_the_first() {
         let mut agent = Agent::new();
         for step in 0..8 {
+            let text = format!("q{step}");
+            agent.turns.push(Turn::User {
+                text: text.clone(),
+                meta: UserMeta::default(),
+            });
             agent.history.push(ApiMessage::User {
-                content: format!("q{step}"),
+                content: text,
                 images: Vec::new(),
             });
         }
         let cut = agent.compact_split(2).expect("a split");
         agent.fold(cut, "first");
         for step in 0..4 {
+            let text = format!("more {step}");
+            agent.turns.push(Turn::User {
+                text: text.clone(),
+                meta: UserMeta::default(),
+            });
             agent.history.push(ApiMessage::User {
-                content: format!("more {step}"),
+                content: text,
                 images: Vec::new(),
             });
         }
@@ -8082,8 +8109,13 @@ mod tests {
         // Only the oldest whole section goes when the list is full.
         for step in 0..COMPACTED_SECTIONS_KEPT {
             for more in 0..4 {
+                let text = format!("later {step} {more}");
+                agent.turns.push(Turn::User {
+                    text: text.clone(),
+                    meta: UserMeta::default(),
+                });
                 agent.history.push(ApiMessage::User {
-                    content: format!("later {step} {more}"),
+                    content: text,
                     images: Vec::new(),
                 });
             }
@@ -8152,6 +8184,66 @@ mod tests {
             ["Goal: earlier questions"],
             "what was compacted away is still the work behind the chat"
         );
+    }
+
+    #[test]
+    fn a_note_in_the_history_does_not_take_the_last_exchange_away() {
+        let mut agent = Agent::new();
+        // Two exchanges, then the verification note: the pane draws it as a notice, the
+        // provider reads it as a user message.
+        for step in 0..2 {
+            assert!(agent.push_user(&format!("question {step}"), UserMeta::default()));
+            agent.turns.push(Turn::Assistant {
+                text: format!("answer {step}"),
+                stopped: false,
+            });
+            agent.history.push(ApiMessage::Assistant {
+                content: format!("answer {step}"),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            });
+        }
+        const NOTE: &str = "Check the work before calling it done.";
+        agent.turns.push(Turn::Notice(NOTE.to_owned()));
+        agent.history.push(ApiMessage::User {
+            content: NOTE.to_owned(),
+            images: Vec::new(),
+        });
+        agent.turns.push(Turn::Assistant {
+            text: "checked".to_owned(),
+            stopped: false,
+        });
+        agent.history.push(ApiMessage::Assistant {
+            content: "checked".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        });
+
+        // The split never lands on the note, so the tail keeps the last question.
+        let cut = agent.compact_split(2).expect("the first exchange can be folded");
+        assert_eq!(cut, 2);
+        agent.fold(cut, "Goal: question 0");
+        assert_eq!(
+            agent.turns.first(),
+            Some(&Turn::User {
+                text: "question 1".to_owned(),
+                meta: UserMeta::default(),
+            }),
+            "the last prompt and the answer to it stay in the chat: {:?}",
+            agent.turns
+        );
+        assert!(
+            agent
+                .turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::Notice(text) if text == NOTE)),
+            "the note stays where it was: {:?}",
+            agent.turns
+        );
+        assert!(matches!(
+            agent.turns.last(),
+            Some(Turn::Assistant { text, .. }) if text == "checked"
+        ));
     }
 
     #[test]

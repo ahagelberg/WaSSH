@@ -7803,13 +7803,14 @@ mod tests {
         let mut history = Vec::new();
         let mut turns = Vec::new();
         for step in 0..5 {
-            history.push(json!({ "role": "user", "content": format!("question {step} {filler}") }));
+            let question = format!("question {step} {filler}");
+            history.push(json!({ "role": "user", "content": question }));
             history.push(json!({
                 "role": "assistant",
                 "content": format!("answer {step} {filler}"),
                 "toolCalls": []
             }));
-            turns.push(json!({ "role": "user", "text": format!("question {step}") }));
+            turns.push(json!({ "role": "user", "text": question }));
             turns.push(json!({ "role": "assistant", "text": format!("answer {step}") }));
         }
         settings.insert(

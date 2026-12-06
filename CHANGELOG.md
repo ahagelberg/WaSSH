@@ -27,6 +27,12 @@
 
 ### Fixed
 
+- Compacting leaves the last exchange in the chat. The provider history carries notes,
+  sub-agent reports and pictures as user messages while the transcript only drew the
+  prompts, and the fold counted every user message; the visible turns were then trimmed one
+  prompt too deep, so a compacted chat commonly showed nothing but the summary, with the
+  last prompt and the answer to it gone. The split is now anchored to a prompt the chat
+  shows, and only those are counted when the transcript is trimmed.
 - Files dragged from Double Commander now land in the Files pane. Double Commander starts
   its own X11 drag only once the pointer has already left its window, so its drop can
   arrive before the file list has been read; the drop was thrown away — while the source
