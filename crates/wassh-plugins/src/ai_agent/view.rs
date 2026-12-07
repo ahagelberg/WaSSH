@@ -2631,6 +2631,7 @@ this chat."
         if self.summary.is_some()
             || self.agent.blocked()
             || self.agent.needs_reply
+            || self.editing.is_some()
             || !self.queued.is_empty()
             // A fold that failed is not asked for again: the chat is left as it is and the
             // user hears about it once.
@@ -2671,7 +2672,7 @@ this chat."
     /// This is what the Compact button and `/compact` do; with automatic compaction off it is
     /// the only path, and it says so when there is nothing to fold.
     fn compact_now(&mut self, settings: &serde_json::Map<String, Value>, host: &str) {
-        if self.summary.is_some() {
+        if self.summary.is_some() || self.editing.is_some() {
             return;
         }
         if self.agent.blocked() || self.agent.needs_reply {
@@ -3237,6 +3238,9 @@ summary."
             self.report_error(EDIT_WHILE_BUSY);
             return;
         }
+        if self.summary.take().is_some() {
+            self.compact_auto = false;
+        }
         self.editing = Some(MessageEdit {
             index,
             text: text.clone(),
@@ -3260,6 +3264,9 @@ summary."
         if self.agent.blocked() {
             self.report_error(EDIT_WHILE_BUSY);
             return;
+        }
+        if self.summary.take().is_some() {
+            self.compact_auto = false;
         }
         if self.agent.rewind_to(index).is_none() {
             return;
@@ -6985,7 +6992,11 @@ impl Plugin for AiAgent {
                         let mode_size = segmented_size(ui, &mode_options);
                         let compact_button = Button::new(COMPACT_LABEL)
                             .compact()
-                            .enabled(self.summary.is_none() && !self.agent.turns.is_empty());
+                            .enabled(
+                                self.summary.is_none()
+                                    && self.editing.is_none()
+                                    && !self.agent.turns.is_empty(),
+                            );
                         let controls = mode_size.x + compact_button.size(ui).x + FOOTER_GAP;
                         let room = (ui.available_width() - action.size(ui).x - FOOTER_GAP * 2.0)
                             .max(0.0);
@@ -7305,6 +7316,7 @@ mod tests {
     /// pane's own controls.
     const PINNED_TOP_MAX: f32 = 100.0;
 
+    use super::super::protocol::ApiMessage;
     use super::super::settings_ui::{API_KEYS_KEY, provider_secret_field};
     use super::*;
     use wassh_core::Palette;
@@ -9608,11 +9620,26 @@ mod tests {
     #[test]
     fn sending_an_edited_prompt_restarts_the_chat_from_it() {
         let mut plugin = two_prompts();
+        plugin.agent.history = vec![
+            ApiMessage::User {
+                content: "first prompt".to_owned(),
+                images: Vec::new(),
+            },
+            ApiMessage::User {
+                content: "second prompt".to_owned(),
+                images: Vec::new(),
+            },
+        ];
+        let (summary_sender, summary_events) = std::sync::mpsc::channel();
+        plugin.summary = Some((SummaryMode::Compact, 1, summary_events));
+        plugin.compact_auto = true;
         let mut settings = serde_json::Map::new();
         let ctx = egui::Context::default();
         frame(&mut plugin, &mut settings, &ctx, Vec::new());
         let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
         frame(&mut plugin, &mut settings, &ctx, click(row_of(&rows, "second prompt")));
+        assert!(plugin.summary.is_none(), "editing cancels the stale summary");
+        assert!(!plugin.compact_auto, "the cancelled automatic fold is cleared");
         let edit = plugin.editing.as_mut().expect("the prompt is being edited");
         edit.text = "rewritten prompt".to_owned();
         frame(&mut plugin, &mut settings, &ctx, Vec::new());
@@ -9629,6 +9656,20 @@ mod tests {
             &plugin.agent.turns[2],
             Turn::User { text, .. } if text == "rewritten prompt"
         ));
+        let prompts: Vec<_> = plugin
+            .agent
+            .history
+            .iter()
+            .filter_map(|message| match message {
+                ApiMessage::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prompts, ["first prompt", "rewritten prompt"]);
+        assert!(
+            summary_sender.send(Ok("summary of the old prompt".to_owned())).is_err(),
+            "a stale compaction result has no receiver"
+        );
     }
 
     #[test]
