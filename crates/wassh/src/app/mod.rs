@@ -2933,12 +2933,60 @@ impl Shell {
     }
 
     fn move_host(&mut self, host_id: &str, group: Option<&str>, index: usize) {
-        if let Some(host) = self.hosts.host_mut(host_id) {
-            host.group_id = group.map(str::to_owned);
-        }
+        let Some(host_position) = self.hosts.hosts.iter().position(|host| host.id == host_id) else {
+            return;
+        };
+        let source_group = self.hosts.hosts[host_position].group_id.clone();
+        let source_index = match source_group.as_deref() {
+            Some(source_group) => self
+                .hosts
+                .hosts_in_group(source_group)
+                .iter()
+                .position(|host| host.id == host_id),
+            None => self
+                .hosts
+                .ungrouped_host_ids
+                .iter()
+                .position(|id| id == host_id),
+        };
         self.hosts.ungrouped_host_ids.retain(|id| id != host_id);
-        if group.is_none() {
-            let position = index.min(self.hosts.ungrouped_host_ids.len());
+
+        if let Some(group) = group {
+            let mut host = self.hosts.hosts.remove(host_position);
+            host.group_id = Some(group.to_owned());
+            let target_index = if source_group.as_deref() == Some(group)
+                && source_index.is_some_and(|source_index| source_index < index)
+            {
+                index - 1
+            } else {
+                index
+            };
+            let group_positions: Vec<usize> = self
+                .hosts
+                .hosts
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.group_id.as_deref() == Some(group))
+                .map(|(position, _)| position)
+                .collect();
+            let insert_at = group_positions
+                .get(target_index)
+                .copied()
+                .or_else(|| group_positions.last().map(|&position| position + 1))
+                .unwrap_or(self.hosts.hosts.len());
+            self.hosts.hosts.insert(insert_at, host);
+        } else {
+            if let Some(host) = self.hosts.host_mut(host_id) {
+                host.group_id = None;
+            }
+            let target_index = if source_group.is_none()
+                && source_index.is_some_and(|source_index| source_index < index)
+            {
+                index - 1
+            } else {
+                index
+            };
+            let position = target_index.min(self.hosts.ungrouped_host_ids.len());
             self.hosts
                 .ungrouped_host_ids
                 .insert(position, host_id.to_owned());
@@ -6009,6 +6057,64 @@ mod tests {
         assert_eq!(
             shell.hosts.ungrouped_host_ids,
             [wassh_core::LOCAL_HOST_ID.to_owned()]
+        );
+    }
+
+    #[test]
+    fn moving_a_grouped_host_reorders_group_members() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        shell.hosts.groups.push(wassh_core::HostGroup {
+            id: "g1".to_owned(),
+            name: "Ops".to_owned(),
+            color: None,
+            collapsed: false,
+        });
+        shell.save_host(host("host-1", "Alpha", Some("g1")));
+        shell.save_host(host("host-2", "Beta", Some("g1")));
+        shell.save_host(host("host-3", "Gamma", Some("g1")));
+
+        shell.move_host("host-1", Some("g1"), 2);
+
+        let names: Vec<_> = shell
+            .hosts
+            .hosts_in_group("g1")
+            .iter()
+            .map(|host| host.name.as_str())
+            .collect();
+        assert_eq!(names, ["Beta", "Alpha", "Gamma"]);
+
+        let stored = shell.config.as_ref().expect("config").hosts.get();
+        let stored_names: Vec<_> = stored
+            .hosts_in_group("g1")
+            .iter()
+            .map(|host| host.name.as_str())
+            .collect();
+        assert_eq!(stored_names, ["Beta", "Alpha", "Gamma"]);
+    }
+
+    #[test]
+    fn moving_an_ungrouped_host_keeps_the_drop_slot() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        shell.save_host(host("host-1", "Alpha", None));
+        shell.save_host(host("host-2", "Beta", None));
+        shell.save_host(host("host-3", "Gamma", None));
+        let drop_index = shell
+            .hosts
+            .ungrouped_host_ids
+            .iter()
+            .position(|id| id == "host-3")
+            .expect("the last host is listed");
+
+        shell.move_host("host-1", None, drop_index);
+
+        assert_eq!(
+            shell.hosts.ungrouped_host_ids,
+            [
+                wassh_core::LOCAL_HOST_ID.to_owned(),
+                "host-2".to_owned(),
+                "host-1".to_owned(),
+                "host-3".to_owned(),
+            ]
         );
     }
 
