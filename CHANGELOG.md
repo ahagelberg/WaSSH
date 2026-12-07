@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.0.23] - 2026-12-07
+
 ### Added
 
 - The AI agent's request to let a script run past its default time shows the program it asks
@@ -103,6 +105,11 @@
   **Ctrl+Insert**, and a copy chord no longer sends `^C` to the terminal behind it.
 - A drag-selection in the agent's transcript survives the selected text scrolling out of view,
   instead of being dropped a moment into the drag.
+- Hosts can be reordered within a group by dragging them to a new position.
+- Multiple sudo commands from one script now request passwords in sequence, so each password
+  goes to the command that asked for it.
+- Editing a prompt cancels any in-progress compaction, preventing its old wording from returning
+  to the agent's context.
 
 ## [2.0.22] - 2026-11-30
 
