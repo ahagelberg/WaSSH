@@ -212,6 +212,8 @@ struct ScriptRun {
     turn: usize,
     /// The call the script is waiting on, with the id it waits under.
     inner: Option<(ApiToolCall, u64)>,
+    /// Calls that need the turn's single waiting slot.
+    pending: VecDeque<(ApiToolCall, u64)>,
     /// Calls the script is running at the same time as others.
     inflight: Vec<InFlight>,
     /// Every call the script has made so far.
@@ -1740,6 +1742,17 @@ impl Agent {
                 }
             }
         }
+        let next = self.script.as_mut().and_then(|run| {
+            if run.inner.is_none() {
+                run.pending.pop_front()
+            } else {
+                None
+            }
+        });
+        if let Some((call, id)) = next {
+            self.dispatch_script_call(call, id, session);
+            progressed = true;
+        }
         progressed |= self.poll_flights(session);
         progressed
     }
@@ -1909,7 +1922,19 @@ belongs in run_command_background, or a script that asks for more time."
             self.start_flight(inner, call.id, session);
             return;
         }
-        self.park_script_call(&inner, call.id);
+        let Some(run) = self.script.as_mut() else {
+            return;
+        };
+        if run.inner.is_some() || !run.pending.is_empty() {
+            run.pending.push_back((inner, call.id));
+            return;
+        }
+        self.dispatch_script_call(inner, call.id, session);
+    }
+
+    /// Use the turn's waiting slot for a script call that cannot run beside it.
+    fn dispatch_script_call(&mut self, inner: ApiToolCall, id: u64, session: Session<'_, '_>) {
+        self.park_script_call(&inner, id);
         let turn = self.script.as_ref().map(|run| run.turn).unwrap_or_default();
         self.dispatch(inner, turn, session);
     }
@@ -3776,6 +3801,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             outer: call.clone(),
             turn,
             inner: None,
+            pending: VecDeque::new(),
             inflight: Vec::new(),
             calls: Vec::new(),
             since: None,
@@ -7023,6 +7049,86 @@ mod tests {
             .count();
         assert_eq!(answers, 1, "{:?}", agent.history);
         assert!(agent.needs_reply);
+    }
+
+    #[test]
+    fn a_script_queues_sudo_calls_instead_of_overwriting_the_prompt() {
+        let mut agent = Agent::new();
+        agent.app_allow = vec!["sudo*".to_owned()];
+        let mut fake = FakeSession::default();
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.begin_tool(
+                ApiToolCall {
+                    id: "c1".to_owned(),
+                    name: TOOL_RUN_SCRIPT.to_owned(),
+                    arguments: serde_json::json!({
+                        "code": r#"
+                            const results = await Promise.all([
+                                tools.run_command({ command: 'sudo true' }),
+                                tools.run_command({ command: 'sudo false' })
+                            ]);
+                            return results.length;
+                        "#
+                    })
+                    .to_string(),
+                },
+                &mut session,
+            );
+        }
+
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            for _ in 0..SCRIPT_POLL_STEPS {
+                if agent.sudo_prompt().is_some() {
+                    break;
+                }
+                if !agent.poll(&mut session) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        assert_eq!(agent.sudo_prompt(), Some(("sudo true", None)));
+
+        fake.answers.insert(
+            EXEC_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "__WASSH_STATUS:0__\n".to_owned(),
+                stderr: String::new(),
+                code: Some(0),
+            },
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.submit_sudo("hunter2", &mut session);
+            for _ in 0..SCRIPT_POLL_STEPS {
+                if agent.sudo_prompt().is_some() {
+                    break;
+                }
+                if !agent.poll(&mut session) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        assert_eq!(agent.sudo_prompt(), Some(("sudo false", None)));
+
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.submit_sudo("hunter2", &mut session);
+        }
+        drive_script(&mut agent, &mut fake);
+        let Some(Turn::Script {
+            calls,
+            failed,
+            result,
+            ..
+        }) = agent.turns.last()
+        else {
+            panic!("expected a script turn, got {:?}", agent.turns.last());
+        };
+        assert!(!failed);
+        assert_eq!(calls.len(), 2);
+        assert!(result.as_deref().is_some_and(|result| result.contains('2')));
     }
 
     #[test]

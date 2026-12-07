@@ -7,11 +7,11 @@
 //! Each run gets a fresh QuickJS runtime on its own thread. The script sees the standard
 //! JavaScript built-ins, a `console`, and `tools`; every `tools.<name>(args)` suspends the
 //! script until this crate answers with the tool's outcome, so nothing else reaches the
-//! host. One call is in flight at a time, which is all the agent's single waiting slot
-//! allows: a script may `Promise.all` a batch, but the calls still run in order. A call the
-//! agent does not answer within [`MAX_CALL_MS`] is failed by the agent, so a command that
-//! hangs rejects the promise instead of stalling the run forever. The run as a whole is held
-//! to its budget plus [`RUN_GRACE_MS`], so waiting on tools cannot stretch a twenty-second
+//! host. A script may `Promise.all` a batch: allowed commands can run concurrently, while
+//! calls that need a prompt take the agent's single waiting slot in order. A call the agent
+//! does not answer within [`MAX_CALL_MS`] is failed by the agent, so a command that hangs
+//! rejects the promise instead of stalling the run forever. The run as a whole is held to
+//! its budget plus [`RUN_GRACE_MS`], so waiting on tools cannot stretch a twenty-second
 //! script into an hour of silence.
 
 use std::collections::VecDeque;
