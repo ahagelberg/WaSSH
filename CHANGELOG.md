@@ -7,6 +7,8 @@
 - The open chat's header counts its sub-agents and opens them: the **N sub-agents** line the chat
   card in the list shows is now in the chat itself, listing each sub-agent's card so one can be
   read without going back to the list.
+- A `spawn_subagent` card in the transcript names the sub-agent it started as a link, so its
+  transcript opens from the call that asked for it.
 
 ## [2.0.23] - 2026-12-07
 
