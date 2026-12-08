@@ -346,6 +346,10 @@ const TOOLS_POPUP_WIDTH: f32 = 280.0;
 const TOOLS_POPUP_PADDING: i8 = 10;
 /// Gap between the popup's lines.
 const SCOPE_POPUP_GAP: f32 = 6.0;
+/// Heading of the popup that lists the chat's sub-agents.
+const SUBAGENTS_TITLE: &str = "Sub-agents";
+/// Tooltip of the chat's sub-agents button.
+const SUBAGENTS_HINT: &str = "Sub-agents this chat started. Open one to read what it did.";
 /// Padding inside a prompt card.
 const PROMPT_CARD_PADDING: i8 = 10;
 /// Side the button that leaves a chat for the list is drawn at.
@@ -877,6 +881,8 @@ pub struct AiAgent {
     copied: Option<(usize, CopyTarget, u64)>,
     /// The scope popup a tag click opened, if any.
     tools_popup: Option<ToolsPopup>,
+    /// The sub-agents popup the chat's count opened, anchored to its button.
+    subagents_popup: Option<egui::Rect>,
     /// Map revision the host's plugin data holds, so a change is written once.
     map_saved: u64,
     /// System-facts revision the host's plugin data holds.
@@ -992,6 +998,7 @@ impl Default for AiAgent {
             applied_web_key: None,
             copied: None,
             tools_popup: None,
+            subagents_popup: None,
             expanded_chats: std::collections::BTreeSet::new(),
             map_saved: 0,
             system_saved: 0,
@@ -3009,6 +3016,7 @@ summary."
         let mut bubbles = Vec::new();
         let mut stop_command = false;
         let mut copy_output = None;
+        let mut open_subagent = None;
         let running = agent.running_command();
         for (index, turn) in agent.turns.iter().enumerate() {
             match turn {
@@ -3058,6 +3066,12 @@ summary."
                     output,
                     failed,
                 } => {
+                    // A spawn's card reads `spawn <name>`, and the name is a way into the
+                    // sub-agent it started.
+                    let spawned = (name == super::protocol::TOOL_SPAWN_SUBAGENT)
+                        .then(|| spawned_subagent(&agent.subagents, output))
+                        .flatten()
+                        .map(|(index, sub)| (index, sub.title.as_str()));
                     let reply = tool_card(
                         ui,
                         palette,
@@ -3069,9 +3083,13 @@ summary."
                             running: running == Some(index),
                             turn_index: index,
                             copied: Self::copied_recently(self.copied, self.agent.now_ms, index),
+                            spawned,
                         },
                     );
                     stop_command |= reply.stop;
+                    if let Some(index) = reply.open_subagent {
+                        open_subagent = Some(index);
+                    }
                     if let Some((target, text)) = reply.copy {
                         copy_output = Some((index, target, text));
                     }
@@ -3217,6 +3235,9 @@ summary."
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(
                 COPY_FEEDBACK_MS,
             ));
+        }
+        if let Some(index) = open_subagent {
+            self.view = ChatView::Subagent(index);
         }
         TranscriptReply {
             bubbles,
@@ -3441,6 +3462,72 @@ summary."
         });
         if clear || escape || pressed_outside {
             self.tools_popup = None;
+        }
+    }
+
+    /// Draw the popup the chat's sub-agent count opened: one row per sub-agent, which shows
+    /// its transcript when picked.
+    ///
+    /// The same cards the list shows under the chat, so a sub-agent reads the same wherever
+    /// it is found.
+    fn subagents_popover(&mut self, ui: &mut Ui, palette: &Palette) {
+        let Some(anchor) = self.subagents_popup else {
+            return;
+        };
+        if self.agent.subagents.is_empty() {
+            self.subagents_popup = None;
+            return;
+        }
+        let mut opened = None;
+        let area = egui::Area::new(egui::Id::unique("ai-subagents-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor.left_bottom() + egui::Vec2::new(0.0, SCOPE_POPUP_GAP))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(to_color32(palette.bg_panel))
+                    .stroke(egui::Stroke::new(1.0, to_color32(palette.border)))
+                    .corner_radius(egui::CornerRadius::same(RADIUS as u8))
+                    .inner_margin(egui::Margin::same(TOOLS_POPUP_PADDING))
+                    .show(ui, |ui| {
+                        ui.set_width(TOOLS_POPUP_WIDTH);
+                        ui.spacing_mut().item_spacing.y = SCOPE_POPUP_GAP;
+                        ui.label(
+                            egui::RichText::new(SUBAGENTS_TITLE)
+                                .size(12.0)
+                                .strong()
+                                .color(to_color32(palette.text)),
+                        );
+                        for (index, sub) in self.agent.subagents.iter().enumerate() {
+                            let card = subagent_row(ui, palette, sub);
+                            let row = ui.interact(
+                                card,
+                                ui.make_persistent_id(("ai-subagent-pick", index)),
+                                egui::Sense::click(),
+                            );
+                            if row.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if row.clicked() {
+                                opened = Some(index);
+                            }
+                        }
+                    });
+            });
+        if let Some(index) = opened {
+            self.view = ChatView::Subagent(index);
+        }
+        let rect = area.response.rect;
+        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let pressed_outside = ui.input(|input| {
+            input
+                .pointer
+                .any_pressed()
+                .then(|| input.pointer.interact_pos())
+                .flatten()
+                .is_some_and(|pos| !rect.contains(pos) && !anchor.contains(pos))
+        });
+        if opened.is_some() || escape || pressed_outside {
+            self.subagents_popup = None;
         }
     }
 
@@ -3951,6 +4038,22 @@ impl StoredChat {
 ///
 /// Neutral rather than accent-filled: a loaded scope is context the conversation carries,
 
+/// How many sub-agents a chat started, as its card and its header say it.
+fn subagent_note(count: usize) -> String {
+    format!("{count} sub-agent{}", if count == 1 { "" } else { "s" })
+}
+
+/// The sub-agent a `spawn_subagent` card started, if it is still with the chat.
+///
+/// Its id is in what the call answered with, so the card leads to the very sub-agent it
+/// started even when two of them were given the same name.
+fn spawned_subagent<'a>(subagents: &'a [Subagent], output: &str) -> Option<(usize, &'a Subagent)> {
+    subagents
+        .iter()
+        .enumerate()
+        .find(|(_, sub)| output.contains(&format!("({})", sub.id)))
+}
+
 /// One sub-agent card under its chat: name, state and how much it has written.
 ///
 /// The card it sits in decides what a click means, so this paints only and reports where it
@@ -4099,11 +4202,7 @@ fn chat_row(
                     return;
                 }
                 ui.add_space(4.0);
-                let note = format!(
-                    "{} sub-agent{}",
-                    chat.subagents.len(),
-                    if chat.subagents.len() == 1 { "" } else { "s" }
-                );
+                let note = subagent_note(chat.subagents.len());
                 note_rect = Some(
                     ui.label(
                         egui::RichText::new(note)
@@ -4603,12 +4702,14 @@ enum CopyTarget {
 ///
 /// The card shows its header only until the user opens it: a transcript of several calls is
 /// read, not scrolled through.
-struct ToolCardState {
+struct ToolCardState<'a> {
     failed: bool,
     running: bool,
     turn_index: usize,
     /// Copy button still showing its confirmation, if any.
     copied: Option<CopyTarget>,
+    /// The sub-agent a `spawn_subagent` card started: its index, and the name to link.
+    spawned: Option<(usize, &'a str)>,
 }
 
 /// What the pointer did to a tool card this frame.
@@ -4616,6 +4717,8 @@ struct ToolCardReply {
     stop: bool,
     /// The copy button that was clicked, with what it should put on the clipboard.
     copy: Option<(CopyTarget, String)>,
+    /// The sub-agent whose name was clicked, if any.
+    open_subagent: Option<usize>,
 }
 
 /// The parts of a `run_script` turn its card draws.
@@ -4839,6 +4942,7 @@ fn tool_card(
         running,
         turn_index,
         copied,
+        spawned,
     } = state;
     let shell = is_shell_tool(name);
     let command = command_text(label);
@@ -4847,6 +4951,7 @@ fn tool_card(
     let output_id = ui.make_persistent_id(("ai-command-output", turn_index));
     let mut stop = false;
     let mut copy = None;
+    let mut open_subagent = None;
     egui::Frame::new()
         .fill(to_color32(palette.bg_input))
         .stroke(egui::Stroke::new(1.0, to_color32(palette.border)))
@@ -4889,15 +4994,7 @@ fn tool_card(
                             .color(outcome_colour),
                     );
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(label)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(to_color32(palette.text)),
-                            )
-                            .truncate(),
-                        );
+                        open_subagent = tool_card_label(ui, palette, label, spawned);
                     });
                 });
             })
@@ -4915,7 +5012,59 @@ fn tool_card(
                 }
             });
         });
-    ToolCardReply { stop, copy }
+    ToolCardReply {
+        stop,
+        copy,
+        open_subagent,
+    }
+}
+
+/// The call a tool card names, with the sub-agent a spawn started as a link on its name.
+///
+/// Returns the sub-agent whose name was clicked, so the card can lead to the transcript of
+/// the agent it started.
+fn tool_card_label(
+    ui: &mut Ui,
+    palette: &Palette,
+    label: &str,
+    spawned: Option<(usize, &str)>,
+) -> Option<usize> {
+    let Some((index, name)) = spawned else {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(11.0)
+                    .monospace()
+                    .color(to_color32(palette.text)),
+            )
+            .truncate(),
+        );
+        return None;
+    };
+    // A spawn's label reads `spawn <name>`, so the rest of it stays plain text.
+    let verb = label.strip_suffix(name).map(str::trim_end).unwrap_or(label);
+    if verb != label {
+        ui.label(
+            egui::RichText::new(verb)
+                .size(11.0)
+                .monospace()
+                .color(to_color32(palette.text)),
+        );
+    }
+    let link = ui.add(
+        egui::Label::new(
+            egui::RichText::new(name)
+                .size(11.0)
+                .monospace()
+                .color(to_color32(palette.accent)),
+        )
+        .truncate()
+        .sense(egui::Sense::click()),
+    );
+    if link.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    link.clicked().then_some(index)
 }
 
 /// The output text, with the button that copies all of it level with its first line.
@@ -6591,6 +6740,7 @@ impl Plugin for AiAgent {
         let mut new_chat = false;
         let mut usage = false;
         let mut tools_button: Option<egui::Response> = None;
+        let mut subagents_button: Option<egui::Response> = None;
         egui::containers::Sides::new()
             .height(BACK_BUTTON_SIZE)
             .shrink_left()
@@ -6683,6 +6833,18 @@ impl Plugin for AiAgent {
                             .show(ui, palette)
                             .on_hover_text(USAGE_HINT)
                             .clicked();
+                        // A chat's sub-agents are a click away from the chat itself, not
+                        // only from its card in the list.
+                        if !self.agent.subagents.is_empty() {
+                            let note = subagent_note(self.agent.subagents.len());
+                            subagents_button = Some(
+                                Button::new(&note)
+                                    .compact()
+                                    .ghost()
+                                    .show(ui, palette)
+                                    .on_hover_text(SUBAGENTS_HINT),
+                            );
+                        }
                     }
                 },
             );
@@ -6694,6 +6856,9 @@ impl Plugin for AiAgent {
         }
         if let Some(tools) = tools_button.filter(|button| button.clicked()) {
             self.tools_popup = Some(ToolsPopup { anchor: tools.rect });
+        }
+        if let Some(button) = subagents_button.filter(|button| button.clicked()) {
+            self.subagents_popup = Some(button.rect);
         }
         if back {
             match self.view {
@@ -7144,6 +7309,7 @@ impl Plugin for AiAgent {
 
         // A popup the tags opened sits over the pane, so a press anywhere else closes it.
         self.tools_popover(ui, palette);
+        self.subagents_popover(ui, palette);
 
         if let Some((allow, remember, everything)) = prompts.approval {
             if everything {
@@ -8670,6 +8836,7 @@ mod tests {
                         running: false,
                         turn_index: 7,
                         copied: None,
+                        spawned: None,
                     },
                 ));
             });
@@ -10155,12 +10322,12 @@ mod tests {
                             ("test", 0),
                         );
                         tool_card(ui, &palette, "run_command", &"long-command".repeat(30), &terminal, ToolCardState {
-                            failed: false, running: false, turn_index: 0, copied: None,
+                            failed: false, running: false, turn_index: 0, copied: None, spawned: None,
                         });
                         // A folded card hides its body, so the long output is painted on its own.
                         tool_output(ui, &palette, &terminal, true, false);
                         tool_card(ui, &palette, "run_command", &"long-command".repeat(30), &terminal, ToolCardState {
-                            failed: false, running: false, turn_index: 1, copied: None,
+                            failed: false, running: false, turn_index: 1, copied: None, spawned: None,
                         });
                     });
                 });
@@ -10608,6 +10775,7 @@ mod tests {
                         running,
                         turn_index: 0,
                         copied: None,
+                        spawned: None,
                     },
                 );
             });
@@ -10656,6 +10824,7 @@ mod tests {
                         running: false,
                         turn_index: 4,
                         copied: None,
+                        spawned: None,
                     },
                 );
             });
@@ -13494,6 +13663,133 @@ mod tests {
             plugin.view,
             ChatView::Chat,
             "the card opens the chat it belongs to"
+        );
+    }
+
+    #[test]
+    fn a_chats_subagents_open_from_the_chat_itself() {
+        let mut plugin = AiAgent::default();
+        plugin.view = ChatView::Chat;
+        plugin.agent.turns.push(Turn::User {
+            text: "delegate the log check".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let index = plugin.agent.begin_subagent("check the logs", "Find the failing unit.", &[]);
+        plugin.agent.subagents[index]
+            .agent
+            .turns
+            .push(Turn::Assistant {
+                text: "api.service is failing".to_owned(),
+                stopped: false,
+            });
+        plugin.agent.subagents[index].end = Some(SubagentEnd::Done);
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        // The header settles its layout on the first frame.
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let button = rows
+            .iter()
+            .find(|(_, _, text)| text == "1 sub-agent")
+            .cloned()
+            .unwrap_or_else(|| panic!("the chat offers no way into its sub-agents: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(button));
+        assert_eq!(
+            plugin.view,
+            ChatView::Chat,
+            "the count opens the list of sub-agents, not one of their transcripts"
+        );
+
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let sub = rows
+            .iter()
+            .find(|(_, _, text)| text == "\u{21b3} check the logs")
+            .cloned()
+            .unwrap_or_else(|| panic!("the popup lists no sub-agent: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(sub));
+        assert_eq!(
+            plugin.view,
+            ChatView::Subagent(0),
+            "the row does not open the sub-agent"
+        );
+        assert!(plugin.subagents_popup.is_none(), "the popup stayed up");
+
+        // Back returns to the chat that started it.
+        frame(&mut plugin, &mut settings, &ctx, click_back());
+        assert_eq!(plugin.view, ChatView::Chat);
+    }
+
+    #[test]
+    fn a_spawn_cards_name_opens_the_subagent_it_started() {
+        let mut plugin = AiAgent::default();
+        plugin.view = ChatView::Chat;
+        plugin.agent.turns.push(Turn::User {
+            text: "delegate the log check".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let index = plugin.agent.begin_subagent("check the logs", "find it", &[]);
+        let id = plugin.agent.subagents[index].id.clone();
+        let call = super::super::protocol::ApiToolCall {
+            id: "c1".to_owned(),
+            name: super::super::protocol::TOOL_SPAWN_SUBAGENT.to_owned(),
+            arguments: r#"{"title":"check the logs","prompt":"find it"}"#.to_owned(),
+        };
+        plugin.agent.turns.push(Turn::Tool {
+            name: call.name.clone(),
+            label: super::super::agent::call_label(&call),
+            // What the pane writes back for a spawn that started.
+            output: format!("Started sub-agent \"check the logs\" ({id}). Its work is listed."),
+            failed: false,
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let name = rows
+            .iter()
+            .find(|(_, _, text)| text == "check the logs")
+            .cloned()
+            .unwrap_or_else(|| panic!("the card does not name the sub-agent: {rows:?}"));
+        frame(&mut plugin, &mut settings, &ctx, click(name));
+        assert_eq!(
+            plugin.view,
+            ChatView::Subagent(0),
+            "the name does not open the sub-agent"
+        );
+
+        // A call that started nothing is a plain label, with nothing to open.
+        plugin.view = ChatView::Chat;
+        plugin.agent.turns.pop();
+        plugin.agent.turns.push(Turn::Tool {
+            name: call.name.clone(),
+            label: super::super::agent::call_label(&call),
+            output: "No model is configured, so the sub-agent cannot start.".to_owned(),
+            failed: true,
+        });
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter().any(|(_, _, text)| text == "spawn check the logs"),
+            "a failed spawn is not spelled out in one label: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_chat_without_subagents_offers_no_subagent_button() {
+        let mut plugin = AiAgent::default();
+        plugin.view = ChatView::Chat;
+        plugin.agent.turns.push(Turn::User {
+            text: "a question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            !rows
+                .iter()
+                .any(|(_, _, text)| text.ends_with(" sub-agent") || text.ends_with(" sub-agents")),
+            "a chat with no sub-agents offers a button for them: {rows:?}"
         );
     }
 
