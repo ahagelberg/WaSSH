@@ -7,6 +7,9 @@
 //! through SFTP; on a Local tab the same requests run on this machine, so the pane
 //! looks and behaves the same either way.
 
+use std::io::Cursor;
+use std::sync::mpsc::Receiver;
+
 use egui::Ui;
 use wassh_core::HeaderHealth;
 use wassh_core::colors;
@@ -298,9 +301,17 @@ pub fn zip_entries(bytes: &[u8]) -> Option<Vec<ZipEntry>> {
 
 /// How much of a file the viewer pulls down.
 pub const VIEW_BYTES: u64 = 256 * 1024;
+/// Maximum bytes read for an image preview.
+pub const IMAGE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 /// Archives are read whole (the central directory sits at the end), so they get
 /// a far bigger cap than a text preview.
 pub const ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
+const VIEWER_DEFAULT_WIDTH: f32 = 720.0;
+const IMAGE_VIEWER_WIDTH_PADDING: f32 = 48.0;
+const IMAGE_DECODE_MAX_DIMENSION: u32 = 32_768;
+const IMAGE_DECODE_MAX_PIXELS: u64 = 64 * 1024 * 1024;
+const IMAGE_DECODE_MAX_ALLOC: u64 = 512 * 1024 * 1024;
+const IMAGE_PREVIEW_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const VIEWER_MIN_CONTENT_HEIGHT: f32 = 320.0;
 const VIEWER_MAX_CONTENT_HEIGHT: f32 = 640.0;
 const VIEWER_MODAL_CHROME_HEIGHT: f32 = 180.0;
@@ -348,6 +359,45 @@ pub enum ViewerMode {
     Plain,
     Markdown,
     Hex,
+    Image,
+}
+
+enum ImagePreview {
+    Loading {
+        path: String,
+        result: Receiver<Result<DecodedImage, String>>,
+    },
+    Ready {
+        path: String,
+        texture: egui::TextureHandle,
+    },
+    Failed {
+        path: String,
+        error: String,
+    },
+}
+
+#[derive(Clone)]
+enum ImagePreviewDisplay {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed(String),
+}
+
+impl ImagePreview {
+    fn path(&self) -> &str {
+        match self {
+            Self::Loading { path, .. } | Self::Ready { path, .. } | Self::Failed { path, .. } => {
+                path
+            }
+        }
+    }
+}
+
+struct DecodedImage {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
 }
 
 /// What a click in the pane asked for.
@@ -528,6 +578,9 @@ pub struct Files {
     clipboard_cut: bool,
     /// File shown in the viewer, if any.
     viewer: Option<Viewer>,
+    /// Decoded image preview for the open file.
+    image_preview: Option<ImagePreview>,
+    image_fullscreen: bool,
     /// Local browser used to choose the files to upload, and its directory.
     picker: Option<String>,
     /// Archive the next ZIP request should write, plus what goes in it.
@@ -547,6 +600,8 @@ pub struct Files {
     table: TableCache,
     /// The file drag the platform still reports is over the pane has already ended.
     stale_drag: bool,
+    /// File paths currently being dragged within the listing.
+    dragged_files: Option<Vec<(String, String)>>,
 }
 
 impl Default for Files {
@@ -568,6 +623,8 @@ impl Default for Files {
             clipboard: Vec::new(),
             clipboard_cut: false,
             viewer: None,
+            image_preview: None,
+            image_fullscreen: false,
             picker: None,
             pending_zip: None,
             save: None,
@@ -577,6 +634,7 @@ impl Default for Files {
             caption: (String::new(), HeaderHealth::Bad),
             table: TableCache::default(),
             stale_drag: false,
+            dragged_files: None,
         }
     }
 }
@@ -590,6 +648,170 @@ impl Files {
         {
             dir.clone_into(&mut self.save_dir);
         }
+    }
+
+    fn image_preview(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> ImagePreviewDisplay {
+        if self
+            .image_preview
+            .as_ref()
+            .is_none_or(|preview| preview.path() != path)
+        {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let name = name.to_owned();
+            let bytes = bytes.to_vec();
+            let result = std::thread::Builder::new()
+                .name("sftp-image-preview".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(decode_image_preview(&name, &bytes));
+                });
+            self.image_preview = Some(match result {
+                Ok(_) => ImagePreview::Loading {
+                    path: path.to_owned(),
+                    result: receiver,
+                },
+                Err(error) => ImagePreview::Failed {
+                    path: path.to_owned(),
+                    error: format!("Could not start image decoder: {error}"),
+                },
+            });
+        }
+
+        let completed = match self.image_preview.as_ref() {
+            Some(ImagePreview::Loading { result, .. }) => match result.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                    "Image decoder stopped without returning a result.".to_owned(),
+                )),
+            },
+            _ => None,
+        };
+        if let Some(result) = completed {
+            self.image_preview = Some(match result {
+                Ok(image) => {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width, image.height],
+                        &image.rgba,
+                    );
+                    ImagePreview::Ready {
+                        path: path.to_owned(),
+                        texture: ctx.load_texture(
+                            format!("sftp-image-preview-{path}"),
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                    }
+                }
+                Err(error) => ImagePreview::Failed {
+                    path: path.to_owned(),
+                    error,
+                },
+            });
+        }
+        match self.image_preview.as_ref() {
+            Some(ImagePreview::Loading { .. }) => ImagePreviewDisplay::Loading,
+            Some(ImagePreview::Ready { texture, .. }) => {
+                ImagePreviewDisplay::Ready(texture.clone())
+            }
+            Some(ImagePreview::Failed { error, .. }) => ImagePreviewDisplay::Failed(error.clone()),
+            None => ImagePreviewDisplay::Failed("Image preview is unavailable.".to_owned()),
+        }
+    }
+
+    fn next_image(&self, current_path: &str) -> Option<&SftpEntry> {
+        let order = sort_entries(&self.entries);
+        let current = order
+            .iter()
+            .position(|index| self.entries[*index].path == current_path)?;
+        (1..order.len())
+            .map(|offset| &self.entries[order[(current + offset) % order.len()]])
+            .find(|entry| !entry.is_dir && is_image_file(&entry.name))
+    }
+
+    fn show_fullscreen_image(
+        &mut self,
+        ui: &mut Ui,
+        viewer: &Viewer,
+        preview: Option<&ImagePreviewDisplay>,
+    ) {
+        let ctx = ui.ctx();
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.viewer = None;
+            self.image_preview = None;
+            self.image_fullscreen = false;
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Space))
+            && let Some(entry) = self.next_image(&viewer.path)
+        {
+            self.viewer = Some(Viewer {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                total: Some(entry.size),
+                mode: Some(ViewerMode::Image),
+            });
+            self.image_preview = None;
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        egui::Area::new(
+            ui.scope_id()
+                .with(("sftp-image-fullscreen", viewer.path.as_str())),
+        )
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+            match preview {
+                Some(ImagePreviewDisplay::Ready(texture)) => {
+                    let size = fit_image_size(texture.size_vec2(), rect.size());
+                    let image_rect = egui::Rect::from_center_size(rect.center(), size);
+                    ui.painter().image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                Some(ImagePreviewDisplay::Loading) => {
+                    ctx.request_repaint_after(IMAGE_PREVIEW_REPAINT_INTERVAL);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Loading image…",
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                Some(ImagePreviewDisplay::Failed(error)) => {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        error,
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                None => {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Image preview is unavailable.",
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+        });
     }
 
     /// Directory the browser shows.
@@ -914,7 +1136,8 @@ impl Plugin for Files {
             .max_height(table_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if let Some(clicked) = self.table(ui, &palette, &listing, loading, error.as_deref())
+                if let Some(clicked) =
+                    self.table(ui, &palette, &listing, loading, error.as_deref(), access)
                 {
                     intent = Some(clicked);
                 }
@@ -997,6 +1220,8 @@ impl Plugin for Files {
                     .iter()
                     .find(|entry| entry.path == path)
                     .map(|entry| entry.size);
+                self.image_preview = None;
+                self.image_fullscreen = false;
                 self.viewer = Some(Viewer {
                     name: file_name(&path).unwrap_or(&path).to_owned(),
                     path,
@@ -1175,6 +1400,7 @@ impl Files {
         listing: &SftpListing,
         loading: bool,
         error: Option<&str>,
+        access: &mut dyn SftpAccess,
     ) -> Option<Intent> {
         let content = ui.available_width();
         let muted = to_color32(palette.text_muted);
@@ -1281,10 +1507,21 @@ impl Files {
         );
 
         let mut intent = None;
+        let mut drop_target = None;
+        let copy_modifier = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+        let pointer_pos = ui.input(|input| input.pointer.interact_pos());
         if let Some(parent) = parent_path(&self.path) {
-            let (rect, response) =
-                ui.allocate_exact_size(egui::Vec2::new(content, ROW_HEIGHT), egui::Sense::click());
-            if response.hovered() {
+            let (rect, response) = ui.allocate_exact_size(
+                egui::Vec2::new(content, ROW_HEIGHT),
+                egui::Sense::click_and_drag(),
+            );
+            let drop_hovered = self.dragged_files.is_some()
+                && pointer_pos.is_some_and(|position| rect.contains(position));
+            if drop_hovered {
+                drop_target = Some(parent.clone());
+                ui.painter()
+                    .rect_filled(rect, 0.0, faded(palette.accent, 0.22));
+            } else if response.hovered() {
                 ui.painter()
                     .rect_filled(rect, 0.0, faded(palette.bg_input, 0.8));
             }
@@ -1329,15 +1566,44 @@ impl Files {
         let icon_width = measure(&cell_font, "📁 ");
         for index in order.iter().copied() {
             let entry = &listing.entries[index];
-            let (rect, response) =
-                ui.allocate_exact_size(egui::Vec2::new(content, ROW_HEIGHT), egui::Sense::click());
+            let (rect, response) = ui.allocate_exact_size(
+                egui::Vec2::new(content, ROW_HEIGHT),
+                egui::Sense::click_and_drag(),
+            );
+            if response.drag_started() && !entry.is_dir {
+                let selected = if self.is_selected(&entry.path) {
+                    self.selected.clone()
+                } else {
+                    vec![entry.path.clone()]
+                };
+                let sources: Vec<(String, String)> = selected
+                    .iter()
+                    .filter_map(|path| {
+                        listing
+                            .entries
+                            .iter()
+                            .find(|candidate| candidate.path == *path && !candidate.is_dir)
+                            .map(|candidate| (candidate.path.clone(), candidate.name.clone()))
+                    })
+                    .collect();
+                self.dragged_files = (!sources.is_empty()).then_some(sources);
+            }
+            let drop_hovered = self.dragged_files.is_some()
+                && pointer_pos.is_some_and(|position| rect.contains(position));
+            if drop_hovered {
+                if entry.is_dir {
+                    drop_target = Some(entry.path.clone());
+                }
+            }
             let selected = self.is_selected(&entry.path);
             let menu_open = self
                 .menu
                 .as_ref()
                 .is_some_and(|(_, path)| path.as_deref() == Some(entry.path.as_str()));
             let painter = ui.painter();
-            if selected {
+            if drop_hovered && entry.is_dir {
+                painter.rect_filled(rect, 0.0, faded(palette.accent, 0.22));
+            } else if selected {
                 painter.rect_filled(
                     rect,
                     0.0,
@@ -1416,6 +1682,46 @@ impl Files {
                     right_aligned,
                     content,
                 );
+            }
+        }
+        if self.dragged_files.is_some() {
+            let cursor = if drop_target.is_some() {
+                if copy_modifier {
+                    egui::CursorIcon::Copy
+                } else {
+                    egui::CursorIcon::Move
+                }
+            } else {
+                egui::CursorIcon::NoDrop
+            };
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        let released =
+            ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
+        if released {
+            if let (Some(sources), Some(destination)) = (self.dragged_files.take(), drop_target) {
+                let items: Vec<(String, String)> = sources
+                    .into_iter()
+                    .map(|(source, name)| {
+                        let destination = join_remote(&destination, &name);
+                        (source, destination)
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    let operation = if copy_modifier { "Copying" } else { "Moving" };
+                    self.set_notice(
+                        format!(
+                            "{operation} {} file{}",
+                            items.len(),
+                            if items.len() == 1 { "" } else { "s" }
+                        ),
+                        false,
+                        ui.input(|input| input.time),
+                    );
+                    access.copy_many(items, !copy_modifier);
+                }
+            } else {
+                self.dragged_files = None;
             }
         }
         self.table.order = order;
@@ -2454,7 +2760,7 @@ impl Files {
         }
     }
 
-    /// The file viewer: text or hex dump, with a download button.
+    /// The file viewer: text, hex dump, or image preview, with a download button.
     fn show_viewer(&mut self, ui: &mut Ui, palette: &Palette, access: &mut dyn SessionAccess) {
         let Some(viewer) = self.viewer.clone() else {
             return;
@@ -2462,6 +2768,8 @@ impl Files {
         let muted = to_color32(palette.text_muted);
         let cap = if is_zip(&viewer.name) {
             ARCHIVE_BYTES
+        } else if is_image_file(&viewer.name) {
+            IMAGE_PREVIEW_BYTES
         } else {
             VIEW_BYTES
         };
@@ -2480,6 +2788,8 @@ impl Files {
         });
         let default_mode = if archive_entries.is_some() {
             ViewerMode::Plain
+        } else if is_image_file(&viewer.name) {
+            ViewerMode::Image
         } else if content
             .as_ref()
             .is_some_and(|content| looks_binary(&content.data))
@@ -2491,15 +2801,52 @@ impl Files {
             ViewerMode::Plain
         };
         let mut mode = viewer.mode.unwrap_or(default_mode);
+        let advance_image = mode == ViewerMode::Image
+            && ui.ctx().input(|input| input.key_pressed(egui::Key::Space));
+        let enter_pressed = ui.ctx().input(|input| input.key_pressed(egui::Key::Enter));
+        let enter_fullscreen = mode == ViewerMode::Image && !self.image_fullscreen && enter_pressed;
+        let image_preview = if mode == ViewerMode::Image {
+            content.as_ref().and_then(|content| {
+                if content.truncated {
+                    None
+                } else {
+                    Some(self.image_preview(ui.ctx(), &viewer.path, &viewer.name, &content.data))
+                }
+            })
+        } else {
+            None
+        };
+        if self.image_fullscreen {
+            if enter_pressed {
+                self.image_fullscreen = false;
+            } else {
+                self.show_fullscreen_image(ui, &viewer, image_preview.as_ref());
+                return;
+            }
+        }
         let mut mode_selected = false;
         let mut close = false;
         let mut download = false;
+        let image_width = image_preview.as_ref().and_then(|preview| match preview {
+            ImagePreviewDisplay::Ready(texture) => Some(texture.size_vec2().x),
+            ImagePreviewDisplay::Loading | ImagePreviewDisplay::Failed(_) => None,
+        });
+        let image_preview_height = image_preview.as_ref().and_then(|preview| match preview {
+            ImagePreviewDisplay::Ready(texture) => Some(image_preview_viewport_height(
+                texture.size_vec2().y,
+                available_viewer_height,
+            )),
+            ImagePreviewDisplay::Loading | ImagePreviewDisplay::Failed(_) => None,
+        });
+        let wanted_width = image_width
+            .map(|width| width + IMAGE_VIEWER_WIDTH_PADDING)
+            .unwrap_or(VIEWER_DEFAULT_WIDTH);
         let response = modal(
             ui.ctx(),
             ("files-viewer", 9),
             palette,
             &viewer.name,
-            dialog_width(ui.ctx(), 720.0),
+            dialog_width(ui.ctx(), wanted_width),
             |ui| {
                 ui.add(
                     egui::Label::new(egui::RichText::new(&viewer.path).size(11.0).color(muted))
@@ -2528,9 +2875,12 @@ impl Files {
                     mode_selected |= ui
                         .radio_value(&mut mode, ViewerMode::Markdown, "Markdown")
                         .clicked();
-                    mode_selected |= ui
-                        .radio_value(&mut mode, ViewerMode::Hex, "Hex")
-                        .clicked();
+                    mode_selected |= ui.radio_value(&mut mode, ViewerMode::Hex, "Hex").clicked();
+                    if is_image_file(&viewer.name) {
+                        mode_selected |= ui
+                            .radio_value(&mut mode, ViewerMode::Image, "Image")
+                            .clicked();
+                    }
                 });
                 ui.add_space(4.0);
                 match &content {
@@ -2549,7 +2899,7 @@ impl Files {
                             }
                             banner.push_str(&format!(
                                 " — file larger than the {} view limit.",
-                                format_entry_size(VIEW_BYTES)
+                                format_entry_size(cap)
                             ));
                             ui.label(egui::RichText::new(banner).size(11.0).color(muted));
                         }
@@ -2607,6 +2957,49 @@ impl Files {
                                         });
                                     }
                                 });
+                        } else if mode == ViewerMode::Image {
+                            match &image_preview {
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new("Image preview is unavailable.")
+                                            .size(12.0)
+                                            .color(muted),
+                                    );
+                                }
+                                Some(ImagePreviewDisplay::Loading) => {
+                                    ui.ctx()
+                                        .request_repaint_after(IMAGE_PREVIEW_REPAINT_INTERVAL);
+                                    ui.label(
+                                        egui::RichText::new("Loading image preview…")
+                                            .size(12.0)
+                                            .color(muted),
+                                    );
+                                }
+                                Some(ImagePreviewDisplay::Failed(error)) => {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Could not preview image: {error}"
+                                        ))
+                                        .size(12.0)
+                                        .color(muted),
+                                    );
+                                }
+                                Some(ImagePreviewDisplay::Ready(texture)) => {
+                                    let preview_height =
+                                        image_preview_height.unwrap_or(viewer_content_height);
+                                    egui::ScrollArea::both()
+                                        .id_salt("wassh-image-viewer")
+                                        .min_scrolled_height(preview_height)
+                                        .max_height(preview_height)
+                                        .auto_shrink([true, true])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Image::new(texture)
+                                                    .fit_to_exact_size(texture.size_vec2()),
+                                            );
+                                        });
+                                }
+                            }
                         } else if content.data.is_empty() {
                             ui.label(egui::RichText::new("File is empty").size(12.0).color(muted));
                         } else {
@@ -2662,10 +3055,27 @@ impl Files {
         );
         if close || response.dismissed {
             self.viewer = None;
+            self.image_preview = None;
+            self.image_fullscreen = false;
             return;
         }
         if mode_selected && let Some(viewer) = self.viewer.as_mut() {
             viewer.mode = Some(mode);
+        }
+        if advance_image && let Some(entry) = self.next_image(&viewer.path) {
+            self.viewer = Some(Viewer {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                total: Some(entry.size),
+                mode: Some(ViewerMode::Image),
+            });
+            self.image_preview = None;
+            return;
+        }
+        if enter_fullscreen {
+            self.image_fullscreen = true;
+            self.show_fullscreen_image(ui, &viewer, image_preview.as_ref());
+            return;
         }
         if download {
             self.begin_download_one(viewer.path.clone());
@@ -3148,6 +3558,100 @@ fn is_markdown_file(name: &str) -> bool {
         })
 }
 
+fn is_image_file(name: &str) -> bool {
+    image_format(name).is_some()
+}
+
+fn image_format(name: &str) -> Option<PreviewImageFormat> {
+    let extension = std::path::Path::new(name).extension()?.to_str()?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "avif" => PreviewImageFormat::Avif,
+        "jxl" => PreviewImageFormat::JpegXl,
+        "bmp" => PreviewImageFormat::Standard(image::ImageFormat::Bmp),
+        "gif" => PreviewImageFormat::Standard(image::ImageFormat::Gif),
+        "jpeg" | "jpg" => PreviewImageFormat::Standard(image::ImageFormat::Jpeg),
+        "png" => PreviewImageFormat::Standard(image::ImageFormat::Png),
+        "webp" => PreviewImageFormat::Standard(image::ImageFormat::WebP),
+        _ => return None,
+    })
+}
+
+enum PreviewImageFormat {
+    Avif,
+    JpegXl,
+    Standard(image::ImageFormat),
+}
+
+fn decode_image_preview(name: &str, bytes: &[u8]) -> Result<DecodedImage, String> {
+    match image_format(name).ok_or_else(|| "Unsupported image format.".to_owned())? {
+        PreviewImageFormat::Avif => {
+            let options = heifer::Options::new()
+                .with_max_threads(1)
+                .with_max_pixels(IMAGE_DECODE_MAX_PIXELS)
+                .with_max_memory_bytes(IMAGE_DECODE_MAX_ALLOC);
+            let image =
+                heifer::decode_srgb_rgba8(bytes, &options).map_err(|error| error.to_string())?;
+            Ok(DecodedImage {
+                width: image.width as usize,
+                height: image.height as usize,
+                rgba: image.data,
+            })
+        }
+        PreviewImageFormat::JpegXl => decode_image_decoder(
+            jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))
+                .map_err(|error| error.to_string())?,
+        ),
+        PreviewImageFormat::Standard(format) => {
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+            reader.limits(image_decode_limits());
+            decode_image_decoder(reader.into_decoder().map_err(|error| error.to_string())?)
+        }
+    }
+}
+
+fn decode_image_decoder(mut decoder: impl image::ImageDecoder) -> Result<DecodedImage, String> {
+    decoder
+        .set_limits(image_decode_limits())
+        .map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
+    validate_image_dimensions(width, height)?;
+    let image = image::DynamicImage::from_decoder(decoder)
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    Ok(DecodedImage {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        rgba: image.into_raw(),
+    })
+}
+
+fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(IMAGE_DECODE_MAX_DIMENSION);
+    limits.max_image_height = Some(IMAGE_DECODE_MAX_DIMENSION);
+    limits.max_alloc = Some(IMAGE_DECODE_MAX_ALLOC);
+    limits
+}
+
+fn fit_image_size(image: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
+    let scale = (bounds.x / image.x).min(bounds.y / image.y).min(1.0);
+    image * scale
+}
+
+fn image_preview_viewport_height(image_height: f32, available_height: f32) -> f32 {
+    image_height.min(available_height)
+}
+
+fn validate_image_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("Image dimensions must be non-zero.".to_owned());
+    }
+    if u64::from(width) * u64::from(height) > IMAGE_DECODE_MAX_PIXELS {
+        return Err("Image dimensions exceed the preview limit.".to_owned());
+    }
+    Ok(())
+}
+
 /// A `hexdump -C`-style dump: offset, sixteen bytes, then their characters.
 pub fn hex_dump(bytes: &[u8]) -> String {
     const PER_ROW: usize = 16;
@@ -3535,6 +4039,7 @@ mod tests {
     struct PointerHarness {
         ctx: egui::Context,
         time: f64,
+        cursor: egui::CursorIcon,
     }
 
     impl PointerHarness {
@@ -3542,6 +4047,7 @@ mod tests {
             Self {
                 ctx: egui::Context::default(),
                 time: 1.0,
+                cursor: egui::CursorIcon::Default,
             }
         }
 
@@ -3599,6 +4105,7 @@ mod tests {
                     };
                     plugin.show(ui, &mut context);
                 });
+                self.cursor = output.platform_output.cursor_icon;
                 texts.clear();
                 for clipped in std::mem::take(&mut output.shapes) {
                     if let egui::Shape::Text(text) = clipped.shape {
@@ -3664,6 +4171,7 @@ mod tests {
                     };
                     plugin.show(ui, &mut context);
                 });
+                self.cursor = output.platform_output.cursor_icon;
                 texts.clear();
                 for clipped in std::mem::take(&mut output.shapes) {
                     if let egui::Shape::Text(text) = clipped.shape {
@@ -3695,6 +4203,54 @@ mod tests {
 
         fn click(&mut self, plugin: &mut Files, access: &mut FakeAccess, pos: egui::Pos2) {
             self.frame(plugin, access, press(pos));
+        }
+
+        fn drag(
+            &mut self,
+            plugin: &mut Files,
+            access: &mut FakeAccess,
+            from: egui::Pos2,
+            to: egui::Pos2,
+            copy: bool,
+        ) -> egui::CursorIcon {
+            let modifiers = if copy {
+                egui::Modifiers::CTRL
+            } else {
+                egui::Modifiers::default()
+            };
+            self.frame(
+                plugin,
+                access,
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(from),
+                    egui::Event::PointerButton {
+                        pos: from,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    },
+                ],
+            );
+            self.frame(plugin, access, vec![egui::Event::PointerMoved(to)]);
+            self.frame(plugin, access, vec![egui::Event::PointerMoved(to)]);
+            let cursor = self.cursor;
+            self.frame(
+                plugin,
+                access,
+                vec![egui::Event::PointerButton {
+                    pos: to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            );
+            self.frame(
+                plugin,
+                access,
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::default())],
+            );
+            cursor
         }
     }
 
@@ -3858,6 +4414,90 @@ mod tests {
         assert!(!plugin.clipboard_cut, "a copy, not a cut");
         assert_eq!(plugin.selected, ["/home/dev/readme.txt"]);
         assert!(plugin.dialog.is_none());
+    }
+
+    #[test]
+    fn dragging_a_file_to_a_subfolder_moves_or_copies_it() {
+        for copy in [false, true] {
+            let mut plugin = Files::default();
+            let mut access = FakeAccess {
+                listing: Some(listing()),
+                ..FakeAccess::default()
+            };
+            let mut pointer = PointerHarness::new();
+            let source = pointer.find(&mut plugin, &mut access, "readme.txt");
+            let target = pointer.find(&mut plugin, &mut access, "docs");
+
+            let cursor = pointer.drag(&mut plugin, &mut access, source, target, copy);
+
+            assert_eq!(
+                access.copies,
+                vec![(
+                    vec![(
+                        "/home/dev/readme.txt".to_owned(),
+                        "/home/dev/docs/readme.txt".to_owned()
+                    )],
+                    !copy
+                )]
+            );
+            assert_eq!(
+                cursor,
+                if copy {
+                    egui::CursorIcon::Copy
+                } else {
+                    egui::CursorIcon::Move
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_a_file_to_the_parent_folder_moves_it_up() {
+        let mut plugin = Files::default();
+        plugin.path = "/home/dev/docs".to_owned();
+        let mut file = entry("readme.txt", false, 1, 0o644, 1_700_000_100);
+        file.path = "/home/dev/docs/readme.txt".to_owned();
+        let mut access = FakeAccess {
+            listing: Some(SftpListing {
+                path: plugin.path.clone(),
+                entries: vec![file],
+            }),
+            ..FakeAccess::default()
+        };
+        let mut pointer = PointerHarness::new();
+        let source = pointer.find(&mut plugin, &mut access, "readme.txt");
+        let parent = pointer.find(&mut plugin, &mut access, "📁 ..");
+
+        let cursor = pointer.drag(&mut plugin, &mut access, source, parent, false);
+
+        assert_eq!(
+            access.copies,
+            vec![(
+                vec![(
+                    "/home/dev/docs/readme.txt".to_owned(),
+                    "/home/dev/readme.txt".to_owned()
+                )],
+                true
+            )]
+        );
+        assert_eq!(cursor, egui::CursorIcon::Move);
+    }
+
+    #[test]
+    fn dropping_a_dragged_file_on_another_file_does_not_transfer_it() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(listing()),
+            ..FakeAccess::default()
+        };
+        let mut pointer = PointerHarness::new();
+        let source = pointer.find(&mut plugin, &mut access, "readme.txt");
+        let target = pointer.find(&mut plugin, &mut access, ".hidden");
+
+        let cursor = pointer.drag(&mut plugin, &mut access, source, target, false);
+
+        assert!(access.copies.is_empty());
+        assert_eq!(cursor, egui::CursorIcon::NoDrop);
     }
 
     #[test]
@@ -4673,6 +5313,223 @@ mod tests {
         assert_eq!(viewer_text(b"hello\r\n"), "hello");
         // Not UTF-8: fall back to byte-per-char instead of losing characters.
         assert_eq!(viewer_text(&[0xE9, b'u']), "éu");
+    }
+
+    #[test]
+    fn image_previews_recognize_all_supported_extensions() {
+        for name in [
+            "photo.jpg",
+            "photo.jpeg",
+            "photo.png",
+            "photo.jxl",
+            "photo.bmp",
+            "photo.gif",
+            "photo.webp",
+            "photo.avif",
+            "photo.AVIF",
+        ] {
+            assert!(is_image_file(name), "{name}");
+        }
+        assert!(!is_image_file("photo.svg"));
+        assert!(!is_image_file("photo.png.txt"));
+    }
+
+    #[test]
+    fn image_previews_decode_png_and_reject_corrupt_data() {
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([20, 40, 60, 255]));
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode PNG");
+
+        let decoded = decode_image_preview("preview.png", encoded.get_ref()).expect("decode PNG");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgba, [20, 40, 60, 255, 20, 40, 60, 255]);
+        assert!(decode_image_preview("broken.png", b"not an image").is_err());
+        assert!(validate_image_dimensions(8_193, 8_193).is_err());
+    }
+
+    #[test]
+    fn image_preview_keeps_the_source_resolution() {
+        let image = image::RgbaImage::from_pixel(1_800, 1_200, image::Rgba([20, 40, 60, 255]));
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode PNG");
+
+        let decoded =
+            decode_image_preview("large.png", encoded.get_ref()).expect("decode full image");
+        assert_eq!((decoded.width, decoded.height), (1_800, 1_200));
+    }
+
+    #[test]
+    fn image_size_fits_bounds_without_upscaling() {
+        assert_eq!(
+            fit_image_size(egui::vec2(800.0, 400.0), egui::vec2(300.0, 300.0)),
+            egui::vec2(300.0, 150.0)
+        );
+        assert_eq!(
+            fit_image_size(egui::vec2(100.0, 50.0), egui::vec2(300.0, 300.0)),
+            egui::vec2(100.0, 50.0)
+        );
+    }
+
+    #[test]
+    fn image_preview_uses_its_height_until_the_screen_limit() {
+        assert_eq!(image_preview_viewport_height(600.0, 720.0), 600.0);
+        assert_eq!(image_preview_viewport_height(700.0, 720.0), 700.0);
+        assert_eq!(image_preview_viewport_height(800.0, 720.0), 720.0);
+    }
+
+    #[test]
+    fn space_moves_to_the_next_viewable_image_and_wraps() {
+        let images = SftpListing {
+            path: "/home/dev".to_owned(),
+            entries: vec![
+                entry("a.png", false, 1, 0o644, 1),
+                entry("b.txt", false, 1, 0o644, 1),
+                entry("c.webp", false, 1, 0o644, 1),
+                entry("d.jpg", false, 1, 0o644, 1),
+            ],
+        };
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(images),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(Viewer {
+            name: "a.png".to_owned(),
+            path: "/home/dev/a.png".to_owned(),
+            total: Some(1),
+            mode: Some(ViewerMode::Image),
+        });
+        let mut pointer = PointerHarness::new();
+        let press_space = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        pointer.frame(&mut plugin, &mut access, Vec::new());
+        pointer.frame(&mut plugin, &mut access, press_space());
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/c.webp")
+        );
+
+        plugin.viewer = Some(Viewer {
+            name: "d.jpg".to_owned(),
+            path: "/home/dev/d.jpg".to_owned(),
+            total: Some(1),
+            mode: Some(ViewerMode::Image),
+        });
+        pointer.frame(&mut plugin, &mut access, press_space());
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/a.png")
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_image_preview() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(listing()),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(Viewer {
+            name: "photo.png".to_owned(),
+            path: "/home/dev/photo.png".to_owned(),
+            total: None,
+            mode: Some(ViewerMode::Image),
+        });
+        let mut pointer = PointerHarness::new();
+        pointer.frame(&mut plugin, &mut access, Vec::new());
+        pointer.frame(
+            &mut plugin,
+            &mut access,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(plugin.viewer.is_none());
+        assert!(plugin.image_preview.is_none());
+    }
+
+    #[test]
+    fn enter_toggles_fullscreen_and_escape_closes_it() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(listing()),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(Viewer {
+            name: "photo.png".to_owned(),
+            path: "/home/dev/photo.png".to_owned(),
+            total: None,
+            mode: Some(ViewerMode::Image),
+        });
+        let mut pointer = PointerHarness::new();
+        pointer.frame(
+            &mut plugin,
+            &mut access,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(plugin.image_fullscreen);
+
+        pointer.frame(
+            &mut plugin,
+            &mut access,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(!plugin.image_fullscreen);
+        assert!(plugin.viewer.is_some());
+
+        pointer.frame(
+            &mut plugin,
+            &mut access,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(plugin.image_fullscreen);
+        pointer.frame(
+            &mut plugin,
+            &mut access,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(plugin.viewer.is_none());
+        assert!(!plugin.image_fullscreen);
     }
 
     #[test]

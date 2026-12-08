@@ -13,6 +13,8 @@ use crate::terminal_view::to_color32;
 
 /// How long a toast stays on screen.
 pub const TOAST_LIFETIME: Duration = Duration::from_secs(5);
+/// How long an error toast stays on screen.
+pub const ERROR_TOAST_LIFETIME: Duration = Duration::from_secs(10);
 /// Minimum width of a toast.
 pub const MIN_WIDTH: f32 = 240.0;
 /// Maximum width of a toast.
@@ -53,15 +55,22 @@ pub struct Toast {
 }
 
 impl Toast {
-    /// Whether this toast has outlived [`TOAST_LIFETIME`] at `now`.
+    fn lifetime(&self) -> Duration {
+        match self.kind {
+            ToastKind::Error => ERROR_TOAST_LIFETIME,
+            ToastKind::Info | ToastKind::Warning => TOAST_LIFETIME,
+        }
+    }
+
+    /// Whether this toast has outlived its lifetime at `now`.
     pub fn is_expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created) >= TOAST_LIFETIME
+        now.saturating_duration_since(self.created) >= self.lifetime()
     }
 
     /// Progress from 1.0 (just shown) to 0.0 (expired), for a fade-out.
     pub fn opacity(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.created).as_secs_f32();
-        let total = TOAST_LIFETIME.as_secs_f32();
+        let total = self.lifetime().as_secs_f32();
         ((total - elapsed) / total).clamp(0.0, 1.0)
     }
 }
@@ -171,6 +180,17 @@ mod tests {
     }
 
     #[test]
+    fn error_toasts_expire_after_ten_seconds() {
+        let toast = Toast {
+            kind: ToastKind::Error,
+            text: "Connection failed".to_owned(),
+            created: Instant::now(),
+        };
+        assert!(!toast.is_expired(toast.created + Duration::from_secs(9)));
+        assert!(toast.is_expired(toast.created + ERROR_TOAST_LIFETIME));
+    }
+
+    #[test]
     fn opacity_fades_to_zero() {
         let toast = Toast {
             kind: ToastKind::Error,
@@ -178,9 +198,9 @@ mod tests {
             created: Instant::now(),
         };
         assert!((toast.opacity(toast.created) - 1.0).abs() < f32::EPSILON);
-        let half = toast.created + TOAST_LIFETIME / 2;
+        let half = toast.created + ERROR_TOAST_LIFETIME / 2;
         assert!((toast.opacity(half) - 0.5).abs() < 0.02);
-        assert_eq!(toast.opacity(toast.created + TOAST_LIFETIME * 2), 0.0);
+        assert_eq!(toast.opacity(toast.created + ERROR_TOAST_LIFETIME * 2), 0.0);
     }
 
     #[test]
