@@ -412,8 +412,22 @@ pub trait RemoteMounts {
     /// Every saved host, without secrets, for the pane's picker.
     fn hosts(&self) -> &[RemoteHost];
 
-    /// Drive letters nothing is using, in the order a picker shows them.
+    /// Mount points nothing is using, in the order a picker shows them.
+    ///
+    /// A drive letter (`X:`) where the platform mounts by letter, a directory otherwise.
     fn free_drives(&self) -> Vec<String>;
+
+    /// What this platform mounts through: `WinFsp`, `sshfs`.
+    fn driver_name(&self) -> &'static str;
+
+    /// Whether the pane may offer to install the driver it names.
+    ///
+    /// Only a platform whose driver this app can fetch answers true; elsewhere the user
+    /// installs it with the system's own package manager, and the pane only says so.
+    fn can_install_driver(&self) -> bool;
+
+    /// An example of what to type in the mount-point field.
+    fn mount_point_hint(&self) -> String;
 
     /// Whether this machine can mount.
     fn driver(&self) -> DriverState;

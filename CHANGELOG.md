@@ -4,6 +4,10 @@
 
 ### Added
 
+- Remote folders can be mounted on Linux. The **Mounts** pane runs the system's `sshfs` and
+  mounts a host's folder at a directory you choose, instead of asking for WinFsp and a drive
+  letter: the pane names the driver of the platform it is on, offers an install button only
+  where this app can fetch the driver, and says which package to install otherwise.
 - The open chat's header counts its sub-agents and opens them: the **N sub-agents** line the chat
   card in the list shows is now in the chat itself, listing each sub-agent's card so one can be
   read without going back to the list.

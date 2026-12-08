@@ -3968,7 +3968,7 @@ const CREDITS: &[(&str, &str)] = &[
     ("tokio — asynchronous runtime", "MIT"),
     ("ureq — HTTP for the AI agent's providers", "MIT OR Apache-2.0"),
     (
-        "WinFsp — Windows File System Proxy, Copyright (C) Bill Zissimopoulos (winfsp.dev) — remote drives",
+        "WinFsp — Windows File System Proxy, Copyright (C) Bill Zissimopoulos (winfsp.dev) — remote folders on Windows",
         "GPLv3 with a FLOSS exception",
     ),
     ("winit — windowing and input", "Apache-2.0"),

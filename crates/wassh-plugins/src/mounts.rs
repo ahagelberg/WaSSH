@@ -1,8 +1,10 @@
-//! Remote folders as local drives: the Mounts pane.
+//! Remote folders mounted locally: the Mounts pane.
 //!
 //! The pane only draws and asks. The app owns the connections, the filesystem behind each
-//! drive and the list of remembered mounts, so a drive outlives the tab it was started from
-//! and every tab shows the same list.
+//! mount and the list of remembered mounts, so a mount outlives the tab it was started from
+//! and every tab shows the same list. Where it lands depends on the platform — a drive letter
+//! on Windows, a directory where `sshfs` serves it on Linux — so the pane takes the name and
+//! the example place from the app rather than naming a driver itself.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,7 +28,7 @@ const POINT_KEY: &str = "mountPoint";
 /// What the pane remembers while it is open.
 #[derive(Default)]
 pub struct MountsPane {
-    /// First free drive letter, chosen once so it does not jump while the user types.
+    /// First free mount point, chosen once so it does not jump while the user types.
     suggested: Option<String>,
 }
 
@@ -93,19 +95,26 @@ impl Plugin for MountsPane {
         let remembered = mounts.borrow().remembered();
         let hosts = Self::pickable_hosts(mounts.borrow().hosts().to_vec(), &context.scope);
         let free = mounts.borrow().free_drives();
+        let driver_name = mounts.borrow().driver_name();
+        let can_install = mounts.borrow().can_install_driver();
         let ready = driver.is_ready();
 
         ui.horizontal(|ui| {
             ui.label(Self::text(&palette, "Remote folders as drives", 13.0));
-            ui.label(Self::muted(
-                &palette,
-                if ready { "WinFsp ready" } else { "needs WinFsp" },
-            ));
+            let state = if ready {
+                format!("{driver_name} ready")
+            } else {
+                format!("needs {driver_name}")
+            };
+            ui.label(Self::muted(&palette, &state));
         });
 
         if let DriverState::Missing(reason) = &driver {
             ui.label(Self::muted(&palette, reason));
-            if ui.button("Install WinFsp").clicked() {
+            // Only a driver this app can fetch is offered; elsewhere the system's package
+            // manager installs it and the reason above says how.
+            let install = format!("Install {driver_name}");
+            if can_install && ui.button(install).clicked() {
                 mounts.borrow_mut().install_driver();
             }
             ui.separator();
@@ -117,7 +126,7 @@ impl Plugin for MountsPane {
         if drives.is_empty() {
             ui.label(Self::muted(
                 &palette,
-                "No folder is mounted. Pick a host and a folder above to get a drive.",
+                "No folder is mounted. Pick a host and a folder above to mount it.",
             ));
         }
         for drive in &drives {
@@ -144,6 +153,15 @@ impl MountsPane {
         ready: bool,
     ) {
         let palette = context.palette;
+        // The platform names its driver and the place it mounts at: a letter on Windows, a
+        // directory where `sshfs` serves the folder.
+        let (driver_name, point_hint) = match context.mounts.clone() {
+            Some(mounts) => {
+                let mounts = mounts.borrow();
+                (mounts.driver_name(), mounts.mount_point_hint())
+            }
+            None => ("the driver", String::new()),
+        };
         if hosts.is_empty() {
             ui.label(Self::muted(
                 &palette,
@@ -200,14 +218,18 @@ impl MountsPane {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut point)
-                            .hint_text("X: or C:\\mnt\\web")
+                            .hint_text(point_hint.as_str())
                             .desired_width(150.0),
                     );
                     egui::ComboBox::from_id_salt("mounts-point")
                         .selected_text("free")
                         .show_ui(ui, |ui| {
-                            for letter in free {
-                                ui.selectable_value(&mut point, letter.clone(), letter.clone());
+                            for free_point in free {
+                                ui.selectable_value(
+                                    &mut point,
+                                    free_point.clone(),
+                                    free_point.clone(),
+                                );
                             }
                         });
                 });
@@ -226,7 +248,7 @@ impl MountsPane {
                 );
             }
             if !ready {
-                ui.label(Self::muted(&palette, "Install WinFsp first."));
+                ui.label(Self::muted(&palette, &format!("Install {driver_name} first.")));
             }
         });
         context.set_text_if_changed(HOST_KEY, &host_id);
