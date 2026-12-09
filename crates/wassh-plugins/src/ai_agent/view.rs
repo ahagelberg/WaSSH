@@ -3049,7 +3049,9 @@ summary."
                     if !text.trim().is_empty() {
                         let turn = &mut parsed[index];
                         let version = turn.fingerprint;
-                        assistant_bubble(ui, palette, &turn.blocks, &mut turn.laid, version);
+                        ui.push_id(("assistant-turn", index), |ui| {
+                            assistant_bubble(ui, palette, &turn.blocks, &mut turn.laid, version);
+                        });
                     }
                     if *stopped {
                         ui.label(
@@ -10342,7 +10344,12 @@ mod tests {
                         let limit = right.min(clipped.clip_rect.right());
                         assert!(rect.rect.right() <= limit, "bubble exceeds pane: {:?} > {limit}", rect.rect);
                     }
-                    egui::Shape::Text(text) if text.galley.text().contains("long-path") || text.galley.text().contains("long-line") => {
+                    egui::Shape::Text(text) if text.galley.text().contains("long-path") => {
+                        found += 1;
+                        assert!(clipped.clip_rect.right() <= right, "code viewport exceeds pane: {:?}", clipped.clip_rect);
+                        assert_eq!(text.galley.rows.len(), 1, "preformatted text must scroll, not wrap");
+                    }
+                    egui::Shape::Text(text) if text.galley.text().contains("long-line") => {
                         found += 1;
                         let limit = right.min(clipped.clip_rect.right());
                         assert!(text.pos.x + text.galley.size().x <= limit, "text exceeds pane: {:?} > {limit}", text.pos.x + text.galley.size().x);
@@ -12198,6 +12205,27 @@ mod tests {
             !rows.iter().any(|(_, _, text)| text.contains("use of")),
             "the pane paints an id clash: {rows:?}"
         );
+    }
+
+    #[test]
+    fn assistant_messages_do_not_share_preformatted_widget_ids() {
+        let mut plugin = AiAgent::default();
+        let text = "```text\nfirst block\n```\n\n```text\nsecond block\n```\n\n| Name | State |\n| --- | --- |\n| api | up |";
+        for _ in 0..2 {
+            plugin.agent.turns.push(Turn::Assistant {
+                text: text.to_owned(),
+                stopped: false,
+            });
+        }
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            assert!(
+                !rows.iter().any(|(_, _, text)| text.contains("use of")),
+                "the pane paints an id clash: {rows:?}"
+            );
+        }
     }
 
     #[test]

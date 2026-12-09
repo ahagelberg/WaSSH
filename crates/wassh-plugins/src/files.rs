@@ -15,8 +15,8 @@ use wassh_core::HeaderHealth;
 use wassh_core::colors;
 use wassh_core::{Palette, SessionStatus};
 use wassh_ui::widgets::{
-    Button, ButtonKind, MenuItem, context_menu, dialog_width, faded, footer, modal, small_button,
-    small_button_enabled, text_input,
+    Button, ButtonKind, MenuItem, context_menu, dialog_width, faded, footer, modal,
+    resizable_modal, small_button, small_button_enabled, text_input,
 };
 
 use crate::plugin::{Plugin, PluginContext, SessionAccess};
@@ -303,18 +303,20 @@ pub fn zip_entries(bytes: &[u8]) -> Option<Vec<ZipEntry>> {
 pub const VIEW_BYTES: u64 = 256 * 1024;
 /// Maximum bytes read for an image preview.
 pub const IMAGE_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum bytes read for a PDF preview.
+pub const PDF_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 /// Archives are read whole (the central directory sits at the end), so they get
 /// a far bigger cap than a text preview.
 pub const ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 const VIEWER_DEFAULT_WIDTH: f32 = 720.0;
-const IMAGE_VIEWER_WIDTH_PADDING: f32 = 48.0;
+const VIEWER_DEFAULT_HEIGHT: f32 = 640.0;
+const PDF_PREVIEW_MAX_DIMENSION: f32 = 2048.0;
+const PDF_PREVIEW_MAX_PIXELS: f64 = 4_194_304.0;
 const IMAGE_DECODE_MAX_DIMENSION: u32 = 32_768;
 const IMAGE_DECODE_MAX_PIXELS: u64 = 64 * 1024 * 1024;
 const IMAGE_DECODE_MAX_ALLOC: u64 = 512 * 1024 * 1024;
 const IMAGE_PREVIEW_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-const VIEWER_MIN_CONTENT_HEIGHT: f32 = 320.0;
-const VIEWER_MAX_CONTENT_HEIGHT: f32 = 640.0;
-const VIEWER_MODAL_CHROME_HEIGHT: f32 = 180.0;
+const VIEWER_FOOTER_HEIGHT: f32 = wassh_ui::widgets::modal::FOOTER_HEIGHT;
 
 /// Settings key for the directory the save dialog starts in.
 const SAVE_DIR_KEY: &str = "saveDir";
@@ -360,6 +362,7 @@ pub enum ViewerMode {
     Markdown,
     Hex,
     Image,
+    Pdf,
 }
 
 enum ImagePreview {
@@ -373,6 +376,27 @@ enum ImagePreview {
     },
     Failed {
         path: String,
+        error: String,
+    },
+}
+
+enum PdfPreview {
+    Loading {
+        path: String,
+        page: usize,
+        page_count: Option<usize>,
+        result: Receiver<Result<RenderedPdfPage, String>>,
+    },
+    Ready {
+        path: String,
+        page: usize,
+        page_count: usize,
+        texture: egui::TextureHandle,
+    },
+    Failed {
+        path: String,
+        page: usize,
+        page_count: Option<usize>,
         error: String,
     },
 }
@@ -398,6 +422,11 @@ struct DecodedImage {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
+}
+
+struct RenderedPdfPage {
+    page_count: usize,
+    image: DecodedImage,
 }
 
 /// What a click in the pane asked for.
@@ -580,6 +609,10 @@ pub struct Files {
     viewer: Option<Viewer>,
     /// Decoded image preview for the open file.
     image_preview: Option<ImagePreview>,
+    fitted_image: Option<egui::TextureId>,
+    viewer_resize: Option<egui::Vec2>,
+    pdf_preview: Option<PdfPreview>,
+    pdf_page: usize,
     image_fullscreen: bool,
     /// Local browser used to choose the files to upload, and its directory.
     picker: Option<String>,
@@ -624,6 +657,10 @@ impl Default for Files {
             clipboard_cut: false,
             viewer: None,
             image_preview: None,
+            fitted_image: None,
+            viewer_resize: None,
+            pdf_preview: None,
+            pdf_page: 0,
             image_fullscreen: false,
             picker: None,
             pending_zip: None,
@@ -724,6 +761,157 @@ impl Files {
         }
     }
 
+    fn pdf_preview(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+        bytes: &[u8],
+        page: usize,
+    ) -> (ImagePreviewDisplay, Option<usize>) {
+        let page_count = self.pdf_preview.as_ref().and_then(|preview| match preview {
+            PdfPreview::Loading {
+                path: preview_path,
+                page_count,
+                ..
+            }
+            | PdfPreview::Failed {
+                path: preview_path,
+                page_count,
+                ..
+            } if preview_path == path => *page_count,
+            PdfPreview::Ready {
+                path: preview_path,
+                page_count,
+                ..
+            } if preview_path == path => Some(*page_count),
+            _ => None,
+        });
+        let matching_page = self.pdf_preview.as_ref().is_some_and(|preview| {
+            matches!(
+                preview,
+                PdfPreview::Loading {
+                    path: preview_path,
+                    page: preview_page,
+                    ..
+                }
+                    | PdfPreview::Ready {
+                        path: preview_path,
+                        page: preview_page,
+                        ..
+                    }
+                    | PdfPreview::Failed {
+                        path: preview_path,
+                        page: preview_page,
+                        ..
+                    } if preview_path == path && *preview_page == page
+            )
+        });
+        if !matching_page {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let bytes = bytes.to_vec();
+            let result = std::thread::Builder::new()
+                .name("sftp-pdf-preview".to_owned())
+                .spawn(move || {
+                    let _ = sender.send(decode_pdf_page(&bytes, page));
+                });
+            self.pdf_preview = Some(match result {
+                Ok(_) => PdfPreview::Loading {
+                    path: path.to_owned(),
+                    page,
+                    page_count,
+                    result: receiver,
+                },
+                Err(error) => PdfPreview::Failed {
+                    path: path.to_owned(),
+                    page,
+                    page_count,
+                    error: format!("Could not start PDF renderer: {error}"),
+                },
+            });
+        }
+
+        let completed = match self.pdf_preview.as_ref() {
+            Some(PdfPreview::Loading { result, .. }) => match result.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                    "PDF renderer stopped without returning a result.".to_owned(),
+                )),
+            },
+            _ => None,
+        };
+        if let Some(result) = completed {
+            let prior_page_count = page_count;
+            self.pdf_preview = Some(match result {
+                Ok(rendered) => {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [rendered.image.width, rendered.image.height],
+                        &rendered.image.rgba,
+                    );
+                    PdfPreview::Ready {
+                        path: path.to_owned(),
+                        page,
+                        page_count: rendered.page_count,
+                        texture: ctx.load_texture(
+                            format!("sftp-pdf-preview-{path}-{page}"),
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                    }
+                }
+                Err(error) => PdfPreview::Failed {
+                    path: path.to_owned(),
+                    page,
+                    page_count: prior_page_count,
+                    error,
+                },
+            });
+        }
+        let page_count = self.pdf_preview.as_ref().and_then(|preview| match preview {
+            PdfPreview::Loading {
+                path: preview_path,
+                page_count,
+                ..
+            }
+            | PdfPreview::Failed {
+                path: preview_path,
+                page_count,
+                ..
+            } if preview_path == path => *page_count,
+            PdfPreview::Ready {
+                path: preview_path,
+                page_count,
+                ..
+            } if preview_path == path => Some(*page_count),
+            _ => None,
+        });
+        let display = match self.pdf_preview.as_ref() {
+            Some(PdfPreview::Loading {
+                path: preview_path,
+                page: preview_page,
+                ..
+            }) if preview_path == path && *preview_page == page => ImagePreviewDisplay::Loading,
+            Some(PdfPreview::Ready {
+                path: preview_path,
+                page: preview_page,
+                texture,
+                ..
+            }) if preview_path == path && *preview_page == page => {
+                ImagePreviewDisplay::Ready(texture.clone())
+            }
+            Some(PdfPreview::Failed {
+                path: preview_path,
+                page: preview_page,
+                error,
+                ..
+            }) if preview_path == path && *preview_page == page => {
+                ImagePreviewDisplay::Failed(error.clone())
+            }
+            _ => ImagePreviewDisplay::Failed("PDF preview is unavailable.".to_owned()),
+        };
+        (display, page_count)
+    }
+
     fn next_image(&self, current_path: &str) -> Option<&SftpEntry> {
         let order = sort_entries(&self.entries);
         let current = order
@@ -731,6 +919,16 @@ impl Files {
             .position(|index| self.entries[*index].path == current_path)?;
         (1..order.len())
             .map(|offset| &self.entries[order[(current + offset) % order.len()]])
+            .find(|entry| !entry.is_dir && is_image_file(&entry.name))
+    }
+
+    fn previous_image(&self, current_path: &str) -> Option<&SftpEntry> {
+        let order = sort_entries(&self.entries);
+        let current = order
+            .iter()
+            .position(|index| self.entries[*index].path == current_path)?;
+        (1..order.len())
+            .map(|offset| &self.entries[order[(current + order.len() - offset) % order.len()]])
             .find(|entry| !entry.is_dir && is_image_file(&entry.name))
     }
 
@@ -745,6 +943,18 @@ impl Files {
             self.viewer = None;
             self.image_preview = None;
             self.image_fullscreen = false;
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Backspace))
+            && let Some(entry) = self.previous_image(&viewer.path)
+        {
+            self.viewer = Some(Viewer {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                total: Some(entry.size),
+                mode: Some(ViewerMode::Image),
+            });
+            self.image_preview = None;
             return;
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Space))
@@ -1221,6 +1431,8 @@ impl Plugin for Files {
                     .find(|entry| entry.path == path)
                     .map(|entry| entry.size);
                 self.image_preview = None;
+                self.pdf_preview = None;
+                self.pdf_page = 0;
                 self.image_fullscreen = false;
                 self.viewer = Some(Viewer {
                     name: file_name(&path).unwrap_or(&path).to_owned(),
@@ -2760,7 +2972,7 @@ impl Files {
         }
     }
 
-    /// The file viewer: text, hex dump, or image preview, with a download button.
+    /// The file viewer: text, hex dump, image or PDF preview, with a download button.
     fn show_viewer(&mut self, ui: &mut Ui, palette: &Palette, access: &mut dyn SessionAccess) {
         let Some(viewer) = self.viewer.clone() else {
             return;
@@ -2768,16 +2980,13 @@ impl Files {
         let muted = to_color32(palette.text_muted);
         let cap = if is_zip(&viewer.name) {
             ARCHIVE_BYTES
+        } else if is_pdf_file(&viewer.name) {
+            PDF_PREVIEW_BYTES
         } else if is_image_file(&viewer.name) {
             IMAGE_PREVIEW_BYTES
         } else {
             VIEW_BYTES
         };
-        let available_viewer_height =
-            (ui.ctx().content_rect().height() - VIEWER_MODAL_CHROME_HEIGHT).max(0.0);
-        let viewer_content_height = available_viewer_height
-            .min(VIEWER_MAX_CONTENT_HEIGHT)
-            .max(available_viewer_height.min(VIEWER_MIN_CONTENT_HEIGHT));
         let content = access.read(&viewer.path, cap);
         let archive_entries = content.as_ref().and_then(|content| {
             if is_zip(&viewer.name) && !content.truncated {
@@ -2788,6 +2997,8 @@ impl Files {
         });
         let default_mode = if archive_entries.is_some() {
             ViewerMode::Plain
+        } else if is_pdf_file(&viewer.name) {
+            ViewerMode::Pdf
         } else if is_image_file(&viewer.name) {
             ViewerMode::Image
         } else if content
@@ -2803,6 +3014,10 @@ impl Files {
         let mut mode = viewer.mode.unwrap_or(default_mode);
         let advance_image = mode == ViewerMode::Image
             && ui.ctx().input(|input| input.key_pressed(egui::Key::Space));
+        let retreat_image = mode == ViewerMode::Image
+            && ui
+                .ctx()
+                .input(|input| input.key_pressed(egui::Key::Backspace));
         let enter_pressed = ui.ctx().input(|input| input.key_pressed(egui::Key::Enter));
         let enter_fullscreen = mode == ViewerMode::Image && !self.image_fullscreen && enter_pressed;
         let image_preview = if mode == ViewerMode::Image {
@@ -2811,6 +3026,18 @@ impl Files {
                     None
                 } else {
                     Some(self.image_preview(ui.ctx(), &viewer.path, &viewer.name, &content.data))
+                }
+            })
+        } else {
+            None
+        };
+        let mut pdf_page = self.pdf_page;
+        let pdf_preview = if mode == ViewerMode::Pdf {
+            content.as_ref().and_then(|content| {
+                if content.truncated {
+                    None
+                } else {
+                    Some(self.pdf_preview(ui.ctx(), &viewer.path, &content.data, pdf_page))
                 }
             })
         } else {
@@ -2827,26 +3054,17 @@ impl Files {
         let mut mode_selected = false;
         let mut close = false;
         let mut download = false;
-        let image_width = image_preview.as_ref().and_then(|preview| match preview {
-            ImagePreviewDisplay::Ready(texture) => Some(texture.size_vec2().x),
-            ImagePreviewDisplay::Loading | ImagePreviewDisplay::Failed(_) => None,
-        });
-        let image_preview_height = image_preview.as_ref().and_then(|preview| match preview {
-            ImagePreviewDisplay::Ready(texture) => Some(image_preview_viewport_height(
-                texture.size_vec2().y,
-                available_viewer_height,
-            )),
-            ImagePreviewDisplay::Loading | ImagePreviewDisplay::Failed(_) => None,
-        });
-        let wanted_width = image_width
-            .map(|width| width + IMAGE_VIEWER_WIDTH_PADDING)
-            .unwrap_or(VIEWER_DEFAULT_WIDTH);
-        let response = modal(
+        let mut image_viewport = None;
+        let response = resizable_modal(
             ui.ctx(),
-            ("files-viewer", 9),
+            ui.scope_id().with("files-viewer"),
             palette,
             &viewer.name,
-            dialog_width(ui.ctx(), wanted_width),
+            egui::vec2(VIEWER_DEFAULT_WIDTH, VIEWER_DEFAULT_HEIGHT),
+            self.viewer_resize.take().filter(|_| {
+                matches!(&image_preview, Some(ImagePreviewDisplay::Ready(texture))
+                    if self.fitted_image == Some(texture.id()))
+            }),
             |ui| {
                 ui.add(
                     egui::Label::new(egui::RichText::new(&viewer.path).size(11.0).color(muted))
@@ -2881,47 +3099,53 @@ impl Files {
                             .radio_value(&mut mode, ViewerMode::Image, "Image")
                             .clicked();
                     }
+                    if is_pdf_file(&viewer.name) {
+                        mode_selected |=
+                            ui.radio_value(&mut mode, ViewerMode::Pdf, "PDF").clicked();
+                    }
                 });
                 ui.add_space(4.0);
-                match &content {
-                    None => {
-                        ui.label(egui::RichText::new("Loading…").size(12.0).color(muted));
-                    }
-                    Some(content) => {
-                        let binary = looks_binary(&content.data);
-                        if content.truncated {
-                            let mut banner = format!(
-                                "Showing first {}",
-                                format_entry_size(content.data.len() as u64)
-                            );
-                            if let Some(total) = viewer.total {
-                                banner.push_str(&format!(" of {}", format_entry_size(total)));
+                let viewer_content_height = (ui.available_height() - VIEWER_FOOTER_HEIGHT).max(0.0);
+                let viewport = egui::ScrollArea::both()
+                    .id_salt(("wassh-file-viewer", &viewer.path, pdf_page))
+                    .max_height(viewer_content_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match &content {
+                            None => {
+                                ui.label(egui::RichText::new("Loading…").size(12.0).color(muted));
                             }
-                            banner.push_str(&format!(
-                                " — file larger than the {} view limit.",
-                                format_entry_size(cap)
-                            ));
-                            ui.label(egui::RichText::new(banner).size(11.0).color(muted));
-                        }
-                        // An archive shows its contents instead of a hex dump.
-                        if let Some(entries) = archive_entries
-                            .as_ref()
-                            .filter(|_| viewer.mode.is_none() && !mode_selected)
-                        {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} entr{}",
-                                    entries.len(),
-                                    if entries.len() == 1 { "y" } else { "ies" }
-                                ))
-                                .size(11.0)
-                                .color(muted),
-                            );
-                            egui::ScrollArea::vertical()
-                                .id_salt("wassh-archive-viewer")
-                                .max_height(viewer_content_height)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
+                            Some(content) => {
+                                let binary = looks_binary(&content.data);
+                                if content.truncated {
+                                    let mut banner = format!(
+                                        "Showing first {}",
+                                        format_entry_size(content.data.len() as u64)
+                                    );
+                                    if let Some(total) = viewer.total {
+                                        banner
+                                            .push_str(&format!(" of {}", format_entry_size(total)));
+                                    }
+                                    banner.push_str(&format!(
+                                        " — file larger than the {} view limit.",
+                                        format_entry_size(cap)
+                                    ));
+                                    ui.label(egui::RichText::new(banner).size(11.0).color(muted));
+                                }
+                                // An archive shows its contents instead of a hex dump.
+                                if let Some(entries) = archive_entries
+                                    .as_ref()
+                                    .filter(|_| viewer.mode.is_none() && !mode_selected)
+                                {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} entr{}",
+                                            entries.len(),
+                                            if entries.len() == 1 { "y" } else { "ies" }
+                                        ))
+                                        .size(11.0)
+                                        .color(muted),
+                                    );
                                     for entry in entries {
                                         ui.horizontal(|ui| {
                                             ui.label(
@@ -2956,93 +3180,154 @@ impl Files {
                                             );
                                         });
                                     }
-                                });
-                        } else if mode == ViewerMode::Image {
-                            match &image_preview {
-                                None => {
-                                    ui.label(
-                                        egui::RichText::new("Image preview is unavailable.")
+                                } else if mode == ViewerMode::Pdf {
+                                    if let Some((preview, page_count)) = &pdf_preview {
+                                        ui.horizontal(|ui| {
+                                            if small_button_enabled(
+                                                ui,
+                                                palette,
+                                                "Previous",
+                                                pdf_page > 0,
+                                            ) {
+                                                pdf_page = pdf_page.saturating_sub(1);
+                                            }
+                                            let page_label = page_count
+                                                .map(|count| {
+                                                    format!("Page {} of {count}", pdf_page + 1)
+                                                })
+                                                .unwrap_or_else(|| "Loading PDF…".to_owned());
+                                            ui.label(
+                                                egui::RichText::new(page_label)
+                                                    .size(11.0)
+                                                    .color(muted),
+                                            );
+                                            if small_button_enabled(
+                                                ui,
+                                                palette,
+                                                "Next",
+                                                page_count
+                                                    .is_some_and(|count| pdf_page + 1 < count),
+                                            ) {
+                                                pdf_page = pdf_page.saturating_add(1);
+                                            }
+                                        });
+                                        match preview {
+                                            ImagePreviewDisplay::Loading => {
+                                                ui.ctx().request_repaint_after(
+                                                    IMAGE_PREVIEW_REPAINT_INTERVAL,
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new("Rendering PDF page…")
+                                                        .size(12.0)
+                                                        .color(muted),
+                                                );
+                                            }
+                                            ImagePreviewDisplay::Failed(error) => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Could not preview PDF: {error}"
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(muted),
+                                                );
+                                            }
+                                            ImagePreviewDisplay::Ready(texture) => {
+                                                ui.add(
+                                                    egui::Image::new(texture)
+                                                        .fit_to_exact_size(texture.size_vec2()),
+                                                );
+                                            }
+                                        }
+                                    } else if content.truncated {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "PDF exceeds the preview size limit.",
+                                            )
                                             .size(12.0)
                                             .color(muted),
-                                    );
-                                }
-                                Some(ImagePreviewDisplay::Loading) => {
-                                    ui.ctx()
-                                        .request_repaint_after(IMAGE_PREVIEW_REPAINT_INTERVAL);
-                                    ui.label(
-                                        egui::RichText::new("Loading image preview…")
-                                            .size(12.0)
-                                            .color(muted),
-                                    );
-                                }
-                                Some(ImagePreviewDisplay::Failed(error)) => {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Could not preview image: {error}"
-                                        ))
-                                        .size(12.0)
-                                        .color(muted),
-                                    );
-                                }
-                                Some(ImagePreviewDisplay::Ready(texture)) => {
-                                    let preview_height =
-                                        image_preview_height.unwrap_or(viewer_content_height);
-                                    egui::ScrollArea::both()
-                                        .id_salt("wassh-image-viewer")
-                                        .min_scrolled_height(preview_height)
-                                        .max_height(preview_height)
-                                        .auto_shrink([true, true])
-                                        .show(ui, |ui| {
+                                        );
+                                    }
+                                } else if mode == ViewerMode::Image {
+                                    match &image_preview {
+                                        None => {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Image preview is unavailable.",
+                                                )
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                        }
+                                        Some(ImagePreviewDisplay::Loading) => {
+                                            ui.ctx().request_repaint_after(
+                                                IMAGE_PREVIEW_REPAINT_INTERVAL,
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("Loading image preview…")
+                                                    .size(12.0)
+                                                    .color(muted),
+                                            );
+                                        }
+                                        Some(ImagePreviewDisplay::Failed(error)) => {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Could not preview image: {error}"
+                                                ))
+                                                .size(12.0)
+                                                .color(muted),
+                                            );
+                                        }
+                                        Some(ImagePreviewDisplay::Ready(texture)) => {
                                             ui.add(
                                                 egui::Image::new(texture)
                                                     .fit_to_exact_size(texture.size_vec2()),
                                             );
-                                        });
-                                }
-                            }
-                        } else if content.data.is_empty() {
-                            ui.label(egui::RichText::new("File is empty").size(12.0).color(muted));
-                        } else {
-                            let body = if mode == ViewerMode::Hex {
-                                hex_dump(&content.data)
-                            } else {
-                                viewer_text(&content.data)
-                            };
-                            let label = |ui: &mut Ui| {
-                                if mode == ViewerMode::Markdown {
-                                    crate::ai_agent::markdown::render(
-                                        ui,
-                                        crate::ai_agent::markdown::Ink::pane(palette),
-                                        &body,
+                                        }
+                                    }
+                                } else if content.data.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("File is empty")
+                                            .size(12.0)
+                                            .color(muted),
                                     );
                                 } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&body)
-                                                .monospace()
+                                    let body = if mode == ViewerMode::Hex {
+                                        hex_dump(&content.data)
+                                    } else {
+                                        viewer_text(&content.data)
+                                    };
+                                    let label = |ui: &mut Ui| {
+                                        if mode == ViewerMode::Markdown {
+                                            crate::ai_agent::markdown::render(
+                                                ui,
+                                                crate::ai_agent::markdown::Ink::pane(palette),
+                                                &body,
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&body)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(to_color32(palette.text)),
+                                                )
+                                                .selectable(true),
+                                            );
+                                        }
+                                    };
+                                    label(ui);
+                                    if binary && mode != ViewerMode::Hex {
+                                        ui.label(
+                                            egui::RichText::new("Binary file, shown as text")
                                                 .size(11.0)
-                                                .color(to_color32(palette.text)),
-                                        )
-                                        .selectable(true),
-                                    );
+                                                .color(muted),
+                                        );
+                                    }
                                 }
-                            };
-                            egui::ScrollArea::both()
-                                .id_salt("wassh-file-viewer")
-                                .min_scrolled_height(viewer_content_height)
-                                .max_height(viewer_content_height)
-                                .auto_shrink([false, false])
-                                .show(ui, label);
-                            if binary && mode != ViewerMode::Hex {
-                                ui.label(
-                                    egui::RichText::new("Binary file, shown as text")
-                                        .size(11.0)
-                                        .color(muted),
-                                );
                             }
                         }
-                    }
-                }
+                    });
+                image_viewport = Some(viewport.inner_rect);
                 footer(ui, |ui| {
                     if small_button_enabled(ui, palette, "Close", true) {
                         close = true;
@@ -3056,9 +3341,12 @@ impl Files {
         if close || response.dismissed {
             self.viewer = None;
             self.image_preview = None;
+            self.pdf_preview = None;
+            self.pdf_page = 0;
             self.image_fullscreen = false;
             return;
         }
+        self.pdf_page = pdf_page;
         if mode_selected && let Some(viewer) = self.viewer.as_mut() {
             viewer.mode = Some(mode);
         }
@@ -3072,10 +3360,29 @@ impl Files {
             self.image_preview = None;
             return;
         }
+        if retreat_image && let Some(entry) = self.previous_image(&viewer.path) {
+            self.viewer = Some(Viewer {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                total: Some(entry.size),
+                mode: Some(ViewerMode::Image),
+            });
+            self.image_preview = None;
+            return;
+        }
         if enter_fullscreen {
             self.image_fullscreen = true;
             self.show_fullscreen_image(ui, &viewer, image_preview.as_ref());
             return;
+        }
+        if mode == ViewerMode::Image
+            && let Some(ImagePreviewDisplay::Ready(texture)) = &image_preview
+            && self.fitted_image != Some(texture.id())
+            && let (Some(window), Some(viewport)) = (response.rect, image_viewport)
+        {
+            self.viewer_resize = Some((window.size() + texture.size_vec2() - viewport.size()).ceil());
+            self.fitted_image = Some(texture.id());
+            ui.ctx().request_repaint();
         }
         if download {
             self.begin_download_one(viewer.path.clone());
@@ -3558,6 +3865,12 @@ fn is_markdown_file(name: &str) -> bool {
         })
 }
 
+fn is_pdf_file(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
 fn is_image_file(name: &str) -> bool {
     image_format(name).is_some()
 }
@@ -3625,6 +3938,44 @@ fn decode_image_decoder(mut decoder: impl image::ImageDecoder) -> Result<Decoded
     })
 }
 
+fn decode_pdf_page(bytes: &[u8], page_index: usize) -> Result<RenderedPdfPage, String> {
+    let pdf = hayro::hayro_syntax::Pdf::new(bytes.to_vec()).map_err(|error| error.to_string())?;
+    let pages = pdf.pages();
+    let page_count = pages.len();
+    let page = pages
+        .get(page_index)
+        .ok_or_else(|| "PDF has no page at the requested index.".to_owned())?;
+    let (width, height) = page.render_dimensions();
+    if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+        return Err("PDF page dimensions are invalid.".to_owned());
+    }
+    let scale = (PDF_PREVIEW_MAX_DIMENSION / width.max(height))
+        .min((PDF_PREVIEW_MAX_PIXELS / (f64::from(width) * f64::from(height))).sqrt() as f32)
+        .min(1.0);
+    if width * scale < 1.0 || height * scale < 1.0 {
+        return Err("PDF page dimensions exceed the preview limits.".to_owned());
+    }
+    let pixmap = hayro::render(
+        page,
+        &hayro::RenderCache::new(),
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    );
+    Ok(RenderedPdfPage {
+        page_count,
+        image: DecodedImage {
+            width: usize::from(pixmap.width()),
+            height: usize::from(pixmap.height()),
+            rgba: pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied),
+        },
+    })
+}
+
 fn image_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(IMAGE_DECODE_MAX_DIMENSION);
@@ -3636,10 +3987,6 @@ fn image_decode_limits() -> image::Limits {
 fn fit_image_size(image: egui::Vec2, bounds: egui::Vec2) -> egui::Vec2 {
     let scale = (bounds.x / image.x).min(bounds.y / image.y).min(1.0);
     image * scale
-}
-
-fn image_preview_viewport_height(image_height: f32, available_height: f32) -> f32 {
-    image_height.min(available_height)
 }
 
 fn validate_image_dimensions(width: u32, height: u32) -> Result<(), String> {
@@ -5335,6 +5682,51 @@ mod tests {
     }
 
     #[test]
+    fn pdf_previews_recognize_extensions_and_render_pages() {
+        assert!(is_pdf_file("document.pdf"));
+        assert!(is_pdf_file("document.PDF"));
+        assert!(!is_pdf_file("document.pdf.txt"));
+
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 32 32] /Resources << >> >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 32] /Resources << >> >>",
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+        }
+        let xref_offset = pdf.len();
+        pdf.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        ));
+
+        let rendered = decode_pdf_page(pdf.as_bytes(), 0).expect("render first page");
+        assert_eq!(rendered.page_count, 2);
+        assert_eq!((rendered.image.width, rendered.image.height), (32, 32));
+        assert_eq!(
+            &rendered.image.rgba[..4],
+            &[255, 255, 255, 255],
+            "PDF pages render against an opaque white background"
+        );
+        let next_page = decode_pdf_page(pdf.as_bytes(), 1).expect("render second page");
+        assert_eq!((next_page.image.width, next_page.image.height), (16, 32));
+        assert!(decode_pdf_page(b"not a PDF", 0).is_err());
+        assert!(decode_pdf_page(pdf.as_bytes(), 2).is_err());
+    }
+
+    #[test]
     fn image_previews_decode_png_and_reject_corrupt_data() {
         let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([20, 40, 60, 255]));
         let mut encoded = Cursor::new(Vec::new());
@@ -5372,13 +5764,6 @@ mod tests {
             fit_image_size(egui::vec2(100.0, 50.0), egui::vec2(300.0, 300.0)),
             egui::vec2(100.0, 50.0)
         );
-    }
-
-    #[test]
-    fn image_preview_uses_its_height_until_the_screen_limit() {
-        assert_eq!(image_preview_viewport_height(600.0, 720.0), 600.0);
-        assert_eq!(image_preview_viewport_height(700.0, 720.0), 700.0);
-        assert_eq!(image_preview_viewport_height(800.0, 720.0), 720.0);
     }
 
     #[test]
@@ -5431,6 +5816,54 @@ mod tests {
         assert_eq!(
             plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
             Some("/home/dev/a.png")
+        );
+    }
+
+    #[test]
+    fn backspace_moves_to_the_previous_viewable_image_and_wraps() {
+        let images = SftpListing {
+            path: "/home/dev".to_owned(),
+            entries: vec![
+                entry("a.png", false, 1, 0o644, 1),
+                entry("b.txt", false, 1, 0o644, 1),
+                entry("c.webp", false, 1, 0o644, 1),
+                entry("d.jpg", false, 1, 0o644, 1),
+            ],
+        };
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(images),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(Viewer {
+            name: "c.webp".to_owned(),
+            path: "/home/dev/c.webp".to_owned(),
+            total: Some(1),
+            mode: Some(ViewerMode::Image),
+        });
+        let mut pointer = PointerHarness::new();
+        let press_backspace = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        pointer.frame(&mut plugin, &mut access, Vec::new());
+        pointer.frame(&mut plugin, &mut access, press_backspace());
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/a.png")
+        );
+
+        plugin.image_fullscreen = true;
+        pointer.frame(&mut plugin, &mut access, press_backspace());
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/d.jpg")
         );
     }
 
@@ -5584,7 +6017,219 @@ mod tests {
     }
 
     #[test]
+    fn preview_geometry_is_stable_while_loading_and_rendering() {
+        const SCREEN_SIZE: egui::Vec2 = egui::Vec2::new(1200.0, 1000.0);
+        const TOLERANCE: f32 = 2.0;
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let path = "/home/dev/document.pdf";
+        let mut plugin = Files::default();
+        let mut access = FakeAccess::default();
+        plugin.viewer = Some(Viewer {
+            path: path.to_owned(),
+            name: "document.pdf".to_owned(),
+            ..Default::default()
+        });
+        let frame = |plugin: &mut Files, access: &mut FakeAccess| {
+            let mut id = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN_SIZE)),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                id = Some(egui::Id::unique("wassh-modal").with(ui.scope_id().with("files-viewer")));
+                plugin.show_viewer(ui, &palette, access);
+            });
+            output.drop_without_applying_deltas();
+            ctx.memory(|memory| memory.area_rect(id.expect("window id")))
+                .expect("preview window")
+        };
+        let initial = frame(&mut plugin, &mut access);
+        assert!(
+            initial.width() >= VIEWER_DEFAULT_WIDTH - TOLERANCE,
+            "{initial:?}"
+        );
+        assert!(
+            initial.height() >= VIEWER_DEFAULT_HEIGHT - TOLERANCE,
+            "{initial:?}"
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        access
+            .contents
+            .insert(path.to_owned(), FileContent::default());
+        plugin.pdf_preview = Some(PdfPreview::Loading {
+            path: path.to_owned(),
+            page: 0,
+            page_count: None,
+            result: receiver,
+        });
+        let rendering = frame(&mut plugin, &mut access);
+        assert!(
+            sender
+                .send(Ok(RenderedPdfPage {
+                    page_count: 1,
+                    image: DecodedImage {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![255, 255, 255, 255],
+                    },
+                }))
+                .is_ok(),
+            "renderer result"
+        );
+        let ready = frame(&mut plugin, &mut access);
+        assert!(matches!(plugin.pdf_preview, Some(PdfPreview::Ready { .. })));
+        for rect in [rendering, ready] {
+            assert!(
+                (rect.min - initial.min).length() <= TOLERANCE,
+                "{initial:?} -> {rect:?}"
+            );
+            assert!(
+                (rect.size() - initial.size()).length() <= TOLERANCE,
+                "{initial:?} -> {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_preview_fits_loaded_images_and_scrolls_when_screen_limited() {
+        const SCREEN_SIZE: egui::Vec2 = egui::Vec2::new(1200.0, 1000.0);
+        const IMAGE_SIZES: [[usize; 2]; 4] = [[400, 360], [900, 700], [1600, 1200], [400, 360]];
+        const SETTLE_FRAMES: usize = 4;
+        const TOLERANCE: f32 = 2.0;
+        const SCROLL_DELTA: f32 = -100.0;
+        const MANUAL_SIZE: egui::Vec2 = egui::Vec2::new(600.0, 500.0);
+        let ctx = egui::Context::default();
+        let palette = Palette::dark();
+        let path = "/home/dev/picture.png";
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN_SIZE);
+        let mut plugin = Files::default();
+        let mut access = FakeAccess::default();
+        plugin.viewer = Some(Viewer {
+            path: path.to_owned(),
+            name: "picture.png".to_owned(),
+            ..Default::default()
+        });
+        let frame = |plugin: &mut Files, access: &mut FakeAccess, events| {
+            let mut id = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    id = Some(egui::Id::unique("wassh-modal").with(ui.scope_id().with("files-viewer")));
+                    plugin.show_viewer(ui, &palette, access);
+                },
+            );
+            let image = output.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Rect(rect) = &clipped.shape else {
+                    return None;
+                };
+                let Some(ImagePreview::Ready { texture, .. }) = &plugin.image_preview else {
+                    return None;
+                };
+                (rect.brush.as_ref()?.fill_texture_id == texture.id())
+                    .then_some((rect.rect, clipped.clip_rect))
+            });
+            output.drop_without_applying_deltas();
+            let window = ctx
+                .memory(|memory| memory.area_rect(id.expect("window id")))
+                .expect("preview window");
+            (window, image)
+        };
+        let (loading, _) = frame(&mut plugin, &mut access, Vec::new());
+        assert!(
+            loading.width() >= VIEWER_DEFAULT_WIDTH - TOLERANCE,
+            "{loading:?}"
+        );
+        assert!(
+            loading.height() >= VIEWER_DEFAULT_HEIGHT - TOLERANCE,
+            "{loading:?}"
+        );
+        access
+            .contents
+            .insert(path.to_owned(), FileContent::default());
+        for size in IMAGE_SIZES {
+            let texture = ctx.load_texture(
+                "test-preview",
+                egui::ColorImage::filled(size, egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            plugin.image_preview = Some(ImagePreview::Ready {
+                path: path.to_owned(),
+                texture,
+            });
+            for _ in 0..SETTLE_FRAMES {
+                frame(&mut plugin, &mut access, Vec::new());
+            }
+            let (window, image) = frame(&mut plugin, &mut access, Vec::new());
+            let (image, clip) = image.expect("image shape");
+            let natural_size = egui::vec2(size[0] as f32, size[1] as f32);
+            assert!(
+                (image.size() - natural_size).length() <= TOLERANCE,
+                "{image:?}"
+            );
+            assert!(screen.expand(TOLERANCE).contains_rect(window), "{window:?}");
+            assert!(
+                plugin.viewer_resize.is_none(),
+                "fitting should only happen once"
+            );
+            if natural_size.x < SCREEN_SIZE.x && natural_size.y < SCREEN_SIZE.y {
+                assert!(
+                    clip.expand(TOLERANCE).contains_rect(image),
+                    "{image:?} clipped by {clip:?}"
+                );
+                if natural_size.x < VIEWER_DEFAULT_WIDTH {
+                    assert!(window.width() < VIEWER_DEFAULT_WIDTH, "{window:?}");
+                }
+            } else {
+                assert!(
+                    (window.size() - SCREEN_SIZE).length() <= TOLERANCE,
+                    "{window:?}"
+                );
+                assert!(
+                    !clip.contains_rect(image),
+                    "{image:?} should overflow {clip:?}"
+                );
+                frame(
+                    &mut plugin,
+                    &mut access,
+                    vec![egui::Event::PointerMoved(clip.center())],
+                );
+                frame(
+                    &mut plugin,
+                    &mut access,
+                    vec![egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(SCROLL_DELTA, SCROLL_DELTA),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Default::default(),
+                    }],
+                );
+                let (_, scrolled) = frame(&mut plugin, &mut access, Vec::new());
+                let (scrolled, _) = scrolled.expect("scrolled image");
+                assert!(scrolled.top() < image.top(), "{image:?} -> {scrolled:?}");
+            }
+            if size == IMAGE_SIZES[1] {
+                plugin.viewer_resize = Some(MANUAL_SIZE);
+                for _ in 0..SETTLE_FRAMES {
+                    frame(&mut plugin, &mut access, Vec::new());
+                }
+                let (resized, _) = frame(&mut plugin, &mut access, Vec::new());
+                assert!(
+                    (resized.size() - MANUAL_SIZE).length() <= TOLERANCE,
+                    "{resized:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_viewer_shows_a_text_file() {
+        const MIN_TEXT_VIEWPORT_HEIGHT: f32 = 240.0;
         let mut plugin = Files::default();
         let mut access = FakeAccess {
             listing: Some(listing()),
@@ -5628,7 +6273,7 @@ mod tests {
             .1
             .y;
         assert!(
-            footer_top - content_top >= VIEWER_MIN_CONTENT_HEIGHT * 0.75,
+            footer_top - content_top >= MIN_TEXT_VIEWPORT_HEIGHT,
             "the text area is still too short: {content_top} to {footer_top}"
         );
     }

@@ -11,6 +11,7 @@ description = "WaSSH built-in plugins and their internal registration API"
 base64 = { workspace = true }
 egui = { workspace = true }
 heifer = { version = "1.2.0", default-features = false, features = ["avif"] }
+hayro = "0.10"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 jxl-oxide = { version = "0.12.6", default-features = false, features = ["image"] }
 regex = { workspace = true }

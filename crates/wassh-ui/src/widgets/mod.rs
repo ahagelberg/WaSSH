@@ -35,7 +35,7 @@ pub use copy::{
 };
 pub use field::{field, password_input, search_input, text_area, text_area_with_id, text_input};
 pub use menu::{MenuItem, MenuState, context_menu};
-pub use modal::{ModalResponse, dialog_width, footer, modal, modal_shown};
+pub use modal::{ModalResponse, dialog_width, footer, modal, modal_shown, resizable_modal};
 pub use number::{clamp_value, number_input};
 pub use select::{select, select_str, select_width};
 pub use slider::{SLIDER_HEIGHT, SLIDER_WIDTH, slider_field, step_slider};
