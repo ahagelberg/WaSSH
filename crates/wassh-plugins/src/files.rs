@@ -338,6 +338,7 @@ enum FileDialog {
     Delete {
         /// Path and whether it is a directory.
         targets: Vec<(String, bool)>,
+        focus_confirmation: bool,
     },
 }
 
@@ -1369,7 +1370,10 @@ impl Plugin for Files {
                 .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
             {
                 let targets = self.selection_with_kind();
-                self.dialog = Some(FileDialog::Delete { targets });
+                self.dialog = Some(FileDialog::Delete {
+                    targets,
+                    focus_confirmation: true,
+                });
             }
             if ui
                 .ctx()
@@ -1564,7 +1568,10 @@ impl Files {
                 .clicked()
             {
                 let targets = self.selection_with_kind();
-                self.dialog = Some(FileDialog::Delete { targets });
+                self.dialog = Some(FileDialog::Delete {
+                    targets,
+                    focus_confirmation: true,
+                });
             }
             toolbar_separator(ui, palette);
             // Folders travel with the files, each under its own name.
@@ -2123,7 +2130,10 @@ impl Files {
                     None => self.selection_with_kind(),
                 };
                 if !targets.is_empty() {
-                    self.dialog = Some(FileDialog::Delete { targets });
+                    self.dialog = Some(FileDialog::Delete {
+                        targets,
+                        focus_confirmation: true,
+                    });
                 }
                 None
             }
@@ -3441,7 +3451,7 @@ impl Files {
                                 .color(muted),
                         );
                     }
-                    FileDialog::Delete { targets } => {
+                    FileDialog::Delete { targets, .. } => {
                         let count = targets.len();
                         ui.label(
                             egui::RichText::new(format!(
@@ -3474,9 +3484,21 @@ impl Files {
                         FileDialog::Delete { .. } => "Delete",
                         _ => "OK",
                     };
-                    if small_button_enabled(ui, palette, label, ready) {
-                        confirm = true;
+                    let mut button = Button::new(label).compact().enabled(ready);
+                    if matches!(draft, FileDialog::Delete { .. }) {
+                        button = button.primary();
                     }
+                    let response = button.show(ui, palette);
+                    if let FileDialog::Delete {
+                        focus_confirmation,
+                        ..
+                    } = &mut draft
+                        && *focus_confirmation
+                    {
+                        response.request_focus();
+                        *focus_confirmation = false;
+                    }
+                    confirm = response.clicked();
                 });
             },
         );
@@ -3514,7 +3536,7 @@ impl Files {
                     ));
                 }
             }
-            FileDialog::Delete { targets } => {
+            FileDialog::Delete { targets, .. } => {
                 for (path, is_dir) in &targets {
                     access.remove(path, *is_dir);
                 }
@@ -4929,12 +4951,102 @@ mod tests {
             }],
         );
         match plugin.dialog.clone() {
-            Some(FileDialog::Delete { targets }) => {
+            Some(FileDialog::Delete { targets, .. }) => {
                 assert_eq!(targets, [("/home/dev/readme.txt".to_owned(), false)]);
             }
             other => panic!("expected the delete dialog, got {other:?}"),
         }
         assert!(access.removed.is_empty(), "nothing is removed yet");
+    }
+
+    #[test]
+    fn delete_confirmation_highlights_and_focuses_confirm_without_trapping_focus() {
+        const SCREEN_SIZE: egui::Vec2 = egui::Vec2::new(800.0, 600.0);
+        const OPEN_ATTEMPTS: usize = 2;
+        let palette = Palette::dark();
+        let path = "/home/dev/readme.txt";
+        for action in [egui::Key::Enter, egui::Key::Escape, egui::Key::Tab] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let mut plugin = Files::default();
+            let mut access = FakeAccess::default();
+            let frame = |plugin: &mut Files, access: &mut FakeAccess, events| {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN_SIZE)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if let Some(dialog) = plugin.dialog.clone() {
+                            plugin.show_dialog(ui, &palette, access, dialog);
+                        }
+                    },
+                );
+                let highlighted = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill == to_color32(palette.accent))
+                });
+                output.drop_without_applying_deltas();
+                highlighted
+            };
+            let key = |key, modifiers| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            for _ in 0..OPEN_ATTEMPTS {
+                plugin.dialog = Some(FileDialog::Delete {
+                    targets: vec![(path.to_owned(), false)],
+                    focus_confirmation: true,
+                });
+                frame(&mut plugin, &mut access, Vec::new());
+                assert!(frame(&mut plugin, &mut access, Vec::new()));
+                let focused = ctx.memory(|memory| memory.focused()).expect("default focus");
+                assert!(access.removed.is_empty());
+                frame(
+                    &mut plugin,
+                    &mut access,
+                    vec![key(
+                        action,
+                        if action == egui::Key::Tab {
+                            egui::Modifiers::SHIFT
+                        } else {
+                            egui::Modifiers::NONE
+                        },
+                    )],
+                );
+                if action == egui::Key::Tab {
+                    frame(&mut plugin, &mut access, Vec::new());
+                    assert_ne!(ctx.memory(|memory| memory.focused()), Some(focused));
+                    frame(
+                        &mut plugin,
+                        &mut access,
+                        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                    );
+                }
+                assert!(plugin.dialog.is_none(), "{action:?} should close the dialog");
+                if action == egui::Key::Enter {
+                    assert_eq!(access.removed, [(path.to_owned(), false)]);
+                    access.removed.clear();
+                } else {
+                    assert!(access.removed.is_empty(), "cancellation must not delete");
+                }
+                frame(
+                    &mut plugin,
+                    &mut access,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        }
     }
 
     #[test]
