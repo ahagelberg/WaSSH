@@ -1,9 +1,9 @@
 //! A small Markdown renderer for assistant messages.
 //!
 //! The reference renders answers with `react-markdown`, so headings, lists,
-//! fenced code and inline emphasis have to look different from plain text. This
-//! renderer covers exactly those constructs: everything it does not understand
-//! is shown verbatim, which is the safest failure for a chat pane.
+//! fenced code and inline emphasis have to look different from plain text.
+//! Tables use aligned cells; unfenced fixed-width tables retain their spacing
+//! in monospaced blocks rather than being joined into prose.
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, TextFormat, Ui};
@@ -19,6 +19,11 @@ const PARAGRAPH_SPACE: f32 = 7.0;
 const LIST_ITEM_SPACE: f32 = 2.0;
 const LIST_MARKER_WIDTH: f32 = 24.0;
 const CODE_TEXT_SIZE: f32 = 12.0;
+const TABLE_MIN_COLUMNS: usize = 2;
+const TABLE_DELIMITER_MIN_DASHES: usize = 3;
+const FIXED_WIDTH_COLUMN_GAP: usize = 2;
+const TABLE_BORDER_CHARACTERS: &str = "+-=|:─═┌┐└┘├┤┬┴┼╔╗╚╝╠╣╦╩╬";
+const TABLE_CORNER_CHARACTERS: &str = "+┌┐└┘├┤╔╗╚╝╠╣";
 /// Line height as a multiple of the text size; egui's own is tighter than a chat reads well.
 const LINE_SPACING: f32 = 1.4;
 /// Alpha of a fenced block's and a bold run's plate on the pane.
@@ -89,8 +94,10 @@ impl Ink {
 pub enum Block {
     /// `# heading` — level 1-6.
     Heading(usize, String),
-    /// A fenced block and its language tag.
+    /// Preformatted text and its optional language tag.
     Code(String, Vec<String>),
+    /// A Markdown table's header and body rows.
+    Table(Vec<String>, Vec<Vec<String>>),
     /// A bullet list item.
     Bullet(String),
     /// A numbered list item.
@@ -184,7 +191,8 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
     };
 
-    for line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
         if let Some((language, lines)) = &mut code {
             if trimmed.trim_start().starts_with("```") {
@@ -201,10 +209,48 @@ pub fn blocks(text: &str) -> Vec<Block> {
             code = Some((language, Vec::new()));
             continue;
         }
-        let indent = trimmed.len() - trimmed.trim_start().len();
         let content = trimmed.trim_start();
         if content.is_empty() {
             flush_paragraph(&mut paragraph, &mut blocks);
+            continue;
+        }
+        if let Some(header) = table_row(content)
+            && lines
+                .peek()
+                .is_some_and(|line| table_delimiter(line, header.len()))
+        {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            lines.next();
+            let mut rows = Vec::new();
+            while let Some(row) = lines.peek().and_then(|line| table_row(line)) {
+                if row.len() != header.len() {
+                    break;
+                }
+                rows.push(row);
+                lines.next();
+            }
+            blocks.push(Block::Table(header, rows));
+            continue;
+        }
+        let columns = fixed_width_columns(trimmed);
+        if is_table_border(content)
+            || (!columns.is_empty()
+                && lines.peek().is_some_and(|next| {
+                    is_table_border(next.trim())
+                        || (trimmed.contains('\t') && next.contains('\t'))
+                        || fixed_width_columns(next)
+                            .iter()
+                            .any(|at| columns.contains(at))
+                }))
+        {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            let mut table = vec![trimmed.to_owned()];
+            while lines.peek().is_some_and(|next| {
+                is_table_border(next.trim()) || !fixed_width_columns(next).is_empty()
+            }) {
+                table.push(lines.next().unwrap().trim_end().to_owned());
+            }
+            blocks.push(Block::Code(String::new(), table));
             continue;
         }
         if let Some(level) = heading_level(content) {
@@ -232,8 +278,6 @@ pub fn blocks(text: &str) -> Vec<Block> {
             blocks.push(Block::Quote(rest.trim().to_owned()));
             continue;
         }
-        // An indented continuation line still belongs to the paragraph above.
-        let _ = indent;
         paragraph.push(content.to_owned());
     }
     if let Some((language, lines)) = code {
@@ -242,6 +286,85 @@ pub fn blocks(text: &str) -> Vec<Block> {
     }
     flush_paragraph(&mut paragraph, &mut blocks);
     blocks
+}
+
+fn table_row(line: &str) -> Option<Vec<String>> {
+    let line = line.trim();
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' if characters.peek() == Some(&'|') => {
+                cell.push(characters.next().unwrap());
+            }
+            '|' => cells.push(std::mem::take(&mut cell)),
+            _ => cell.push(character),
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    cells.push(cell);
+    if line.starts_with('|') {
+        cells.remove(0);
+    }
+    if line.ends_with('|') && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
+    (cells.len() >= TABLE_MIN_COLUMNS).then(|| {
+        cells
+            .into_iter()
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    })
+}
+
+fn table_delimiter(line: &str, columns: usize) -> bool {
+    table_row(line).is_some_and(|cells| {
+        cells.len() == columns
+            && cells.iter().all(|cell| {
+                let dashes = cell.strip_prefix(':').unwrap_or(cell);
+                let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+                dashes.len() >= TABLE_DELIMITER_MIN_DASHES
+                    && dashes.chars().all(|character| character == '-')
+            })
+    })
+}
+
+fn is_table_border(line: &str) -> bool {
+    let has_horizontal = line
+        .chars()
+        .any(|character| matches!(character, '-' | '=' | '─' | '═'));
+    let has_corner = line
+        .chars()
+        .any(|character| TABLE_CORNER_CHARACTERS.contains(character));
+    has_horizontal
+        && has_corner
+        && line.chars().all(|character| {
+            character.is_whitespace() || TABLE_BORDER_CHARACTERS.contains(character)
+        })
+}
+
+fn fixed_width_columns(line: &str) -> Vec<usize> {
+    let mut columns = Vec::new();
+    let mut gap = 0;
+    let mut has_text = false;
+    for (index, character) in line.chars().enumerate() {
+        if character == ' ' {
+            gap += 1;
+            continue;
+        }
+        if has_text && (gap >= FIXED_WIDTH_COLUMN_GAP || character == '\t') {
+            columns.push(index);
+        }
+        if matches!(character, '|' | '│' | '║') {
+            columns.push(index);
+        }
+        gap = 0;
+        has_text = true;
+    }
+    columns
 }
 
 /// `# ` … `###### ` → the level.
@@ -456,8 +579,41 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block], version: u64, laid: &mut La
                     .fill(ink.plate)
                     .inner_margin(egui::Margin::symmetric(6, 4))
                     .show(ui, |ui| {
-                        let job = laid.job(version, index, ink, || code_job(lines, ink));
-                        selectable(ui, egui::Label::new(job));
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("markdown-code", index))
+                            .show(ui, |ui| {
+                                let job = laid.job(version, index, ink, || code_job(lines, ink));
+                                selectable(ui, egui::Label::new(job).extend());
+                            });
+                    });
+                ui.add_space(PARAGRAPH_SPACE);
+            }
+            Block::Table(header, rows) => {
+                egui::ScrollArea::horizontal()
+                    .id_salt(("markdown-table", index))
+                    .show(ui, |ui| {
+                        egui::Grid::new(("markdown-table-cells", index))
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for cell in header {
+                                    let mut job = inline_job(cell, ink, BODY_TEXT_SIZE);
+                                    for section in &mut job.sections {
+                                        section.format.background = ink.strong;
+                                    }
+                                    selectable(ui, egui::Label::new(job).extend());
+                                }
+                                ui.end_row();
+                                for row in rows {
+                                    for cell in row {
+                                        selectable(
+                                            ui,
+                                            egui::Label::new(inline_job(cell, ink, BODY_TEXT_SIZE))
+                                                .extend(),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                     });
                 ui.add_space(PARAGRAPH_SPACE);
             }
@@ -468,7 +624,7 @@ pub fn draw(ui: &mut Ui, ink: Ink, blocks: &[Block], version: u64, laid: &mut La
     }
 }
 
-/// The job of one fenced block: one monospaced run of its lines.
+/// The job of one preformatted block: one monospaced run of its lines.
 fn code_job(lines: &[String], ink: Ink) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
@@ -556,6 +712,129 @@ mod tests {
     fn an_unclosed_fence_is_still_code() {
         let parsed = blocks("```\nstill code\n");
         assert_eq!(parsed, vec![Block::Code(String::new(), vec!["still code".to_owned()])]);
+    }
+
+    #[test]
+    fn markdown_tables_keep_cells_and_surrounding_prose_separate() {
+        assert_eq!(
+            blocks("Results:\nName | Status\n:--- | ---:\n**api** | `up`\nworker | down\n\nDone."),
+            vec![
+                Block::Paragraph("Results:".to_owned()),
+                Block::Table(
+                    vec!["Name".to_owned(), "Status".to_owned()],
+                    vec![
+                        vec!["**api**".to_owned(), "`up`".to_owned()],
+                        vec!["worker".to_owned(), "down".to_owned()],
+                    ],
+                ),
+                Block::Paragraph("Done.".to_owned()),
+            ]
+        );
+        assert_eq!(
+            blocks("| Command | Result |\n| --- | --- |\n| `a \\| b` | ok |"),
+            vec![Block::Table(
+                vec!["Command".to_owned(), "Result".to_owned()],
+                vec![vec!["`a | b`".to_owned(), "ok".to_owned()]],
+            )]
+        );
+        assert_eq!(
+            blocks("one | two\n--- | --- | ---"),
+            vec![Block::Code(
+                String::new(),
+                vec!["one | two".to_owned(), "--- | --- | ---".to_owned()],
+            )]
+        );
+    }
+
+    #[test]
+    fn unfenced_tables_preserve_spacing_and_line_breaks() {
+        for table in [
+            "+--------+--------+\n| Name   | State  |\n+--------+--------+\n| api    | up     |\n+--------+--------+",
+            "┌────────┬────────┐\n│ Name   │ State  │\n├────────┼────────┤\n│ api    │ up     │\n└────────┴────────┘",
+            "Name      State\napi       up\nworker    down",
+            "Name\tState\napi\tup\nworker\tdown",
+        ] {
+            assert_eq!(
+                blocks(&format!("Results:\n{table}\n\nDone.")),
+                vec![
+                    Block::Paragraph("Results:".to_owned()),
+                    Block::Code(String::new(), table.lines().map(str::to_owned).collect()),
+                    Block::Paragraph("Done.".to_owned()),
+                ],
+                "{table}"
+            );
+        }
+        assert_eq!(
+            blocks("An ordinary sentence.\nAnother sentence follows.\n\nUse a | b in the shell."),
+            vec![
+                Block::Paragraph("An ordinary sentence. Another sentence follows.".to_owned()),
+                Block::Paragraph("Use a | b in the shell.".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fenced_tables_remain_literal_code() {
+        let table = "| Name | State |\n| --- | --- |\n| api | up |";
+        assert_eq!(
+            blocks(&format!("```text\n{table}\n```")),
+            vec![Block::Code(
+                "text".to_owned(),
+                table.lines().map(str::to_owned).collect(),
+            )]
+        );
+    }
+
+    #[test]
+    fn wide_code_and_tables_scroll_instead_of_wrapping_or_widening_the_pane() {
+        const PANE_WIDTH: f32 = 180.0;
+        const PANE_HEIGHT: f32 = 480.0;
+        const LAYOUT_TOLERANCE: f32 = 1.0;
+        let code = "an_unbroken_identifier_that_is_far_wider_than_the_available_chat_pane";
+        let text = format!(
+            "```\n{code}\n```\n\n| Name | State |\n| --- | --- |\n| api | up |\n| worker | {code} |"
+        );
+        let context = egui::Context::default();
+        let mut labels = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(PANE_WIDTH, PANE_HEIGHT),
+                )),
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| {
+                ui.set_max_width(PANE_WIDTH);
+                render(ui, Ink::pane(&Palette::dark()), &text);
+                assert!(ui.min_rect().width() <= PANE_WIDTH + LAYOUT_TOLERANCE);
+            });
+            labels.clear();
+            for clipped in std::mem::take(&mut output.shapes) {
+                collect_text_shapes(&clipped.shape, &mut labels);
+            }
+            output.drop_without_applying_deltas();
+        }
+        let code_label = labels
+            .iter()
+            .find(|(text, _, _)| text == code)
+            .expect("code");
+        assert!(code_label.2 <= CODE_TEXT_SIZE * LINE_SPACING + LAYOUT_TOLERANCE);
+        for (header, cell) in [("Name", "api"), ("State", "up")] {
+            let header = labels
+                .iter()
+                .find(|(text, _, _)| text == header)
+                .expect("header");
+            let cell = labels
+                .iter()
+                .find(|(text, _, _)| text == cell)
+                .expect("cell");
+            assert!(
+                (header.1.x - cell.1.x).abs() <= LAYOUT_TOLERANCE,
+                "{labels:?}"
+            );
+            assert!(header.1.y < cell.1.y, "{labels:?}");
+        }
     }
 
     #[test]

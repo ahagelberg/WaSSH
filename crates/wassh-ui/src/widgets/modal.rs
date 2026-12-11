@@ -41,11 +41,13 @@ pub fn dialog_width(ctx: &Context, wanted: f32) -> f32 {
     (screen - WINDOW_MARGIN).clamp(MIN_DIALOG_WIDTH, wanted.max(MIN_DIALOG_WIDTH))
 }
 
-/// How a modal was closed this frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A modal's geometry and dismissal state.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ModalResponse {
     /// True when the user asked to close the dialog.
     pub dismissed: bool,
+    /// Outer bounds of the visible dialog.
+    pub rect: Option<egui::Rect>,
 }
 
 impl ModalResponse {
@@ -53,6 +55,30 @@ impl ModalResponse {
     pub fn is_open(&self) -> bool {
         !self.dismissed
     }
+}
+
+fn modal_backdrop(ctx: &Context, id: &(impl Hash + Debug)) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| data.insert_temp(Id::unique(MODAL_FRAME_ID), frame));
+    let screen = ctx.content_rect();
+    let mut dismissed = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    // Every id below hangs off the dialog's own id: two modals can be open in one frame
+    // (a plugin's editor and a dialog it opens on top of itself), and shared ids in two
+    // layers trip egui's "widget id changed layer_id during the frame" assertion.
+    let backdrop_id = Id::unique("wassh-modal-backdrop").with(&id);
+    egui::Area::new(backdrop_id)
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(BACKDROP_ALPHA));
+            if response.clicked() {
+                dismissed = true;
+            }
+        });
+    dismissed
 }
 
 /// Draw a modal dialog and return whether it was dismissed.
@@ -67,31 +93,10 @@ pub fn modal(
     width: f32,
     body: impl FnOnce(&mut Ui),
 ) -> ModalResponse {
-    let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|data| data.insert_temp(Id::unique(MODAL_FRAME_ID), frame));
-    let screen = ctx.content_rect();
-    let mut dismissed = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    // Every id below hangs off the dialog's own id: two modals can be open in one frame
-    // (a plugin's editor and a dialog it opens on top of itself), and shared ids in two
-    // layers trip egui's "widget id changed layer_id during the frame" assertion.
-    let backdrop_id = Id::unique("wassh-modal-backdrop").with(&id);
+    let mut dismissed = modal_backdrop(ctx, &id);
     let panel_id = Id::unique("wassh-modal").with(&id);
     let close_id = Id::unique("wassh-modal-close").with(&id);
-
-    egui::Area::new(backdrop_id)
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(BACKDROP_ALPHA));
-            if response.clicked() {
-                dismissed = true;
-            }
-        });
-
-    egui::Area::new(panel_id)
+    let response = egui::Area::new(panel_id)
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
@@ -158,7 +163,57 @@ pub fn modal(
             });
         });
 
-    ModalResponse { dismissed }
+    ModalResponse {
+        dismissed,
+        rect: Some(response.response.rect),
+    }
+}
+
+/// A movable, resizable modal whose geometry is retained under `id` in egui memory.
+/// `resize_to` applies a one-frame size request without disabling subsequent manual resizing.
+pub fn resizable_modal(
+    ctx: &Context,
+    id: impl Hash + Debug,
+    palette: &Palette,
+    title: &str,
+    default_size: Vec2,
+    resize_to: Option<Vec2>,
+    body: impl FnOnce(&mut Ui),
+) -> ModalResponse {
+    let dismissed = modal_backdrop(ctx, &id);
+    let mut open = true;
+    let size = default_size.min(ctx.content_rect().size());
+    let mut window = egui::Window::new(egui::RichText::new(title).color(to_color32(palette.text)))
+        .id(Id::unique("wassh-modal").with(&id))
+        .order(egui::Order::Foreground)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .drag_area(egui::WindowDrag::TitleBar)
+        .default_size(size)
+        .min_size(Vec2::splat(MIN_DIALOG_WIDTH).min(size))
+        .default_pos(ctx.content_rect().center() - size / 2.0)
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(to_color32(palette.bg_panel))
+                .stroke(Stroke::new(1.0, to_color32(palette.border)))
+                .corner_radius(DIALOG_RADIUS)
+                .inner_margin(BODY_PADDING),
+        );
+    if let Some(requested) = resize_to {
+        let requested = requested
+            .max(Vec2::splat(MIN_DIALOG_WIDTH))
+            .min(ctx.content_rect().size());
+        window = window.min_size(requested).max_size(requested);
+    }
+    let response = window.show(ctx, |ui| {
+        ui.set_min_size(ui.available_size());
+        body(ui);
+    });
+    ModalResponse {
+        dismissed: dismissed || !open,
+        rect: response.map(|response| response.response.rect),
+    }
 }
 
 /// Draw a footer with right-aligned action buttons.
@@ -184,8 +239,11 @@ mod tests {
 
     #[test]
     fn modal_response_reports_open_state() {
-        assert!(ModalResponse { dismissed: false }.is_open());
-        assert!(!ModalResponse { dismissed: true }.is_open());
+        assert!(ModalResponse::default().is_open());
+        assert!(!ModalResponse {
+            dismissed: true,
+            ..Default::default()
+        }.is_open());
     }
 
     #[test]
@@ -243,5 +301,118 @@ mod tests {
             });
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn resizable_modal_retains_dragged_and_resized_geometry_when_reopened() {
+        const SCREEN_SIZE: Vec2 = Vec2::new(1200.0, 1000.0);
+        const DEFAULT_SIZE: Vec2 = Vec2::new(640.0, 480.0);
+        const FITTED_SIZE: Vec2 = Vec2::new(560.0, 400.0);
+        const DRAG_OFFSET: Vec2 = Vec2::new(60.0, 40.0);
+        const RESIZE_OFFSET: Vec2 = Vec2::new(100.0, 80.0);
+        const TITLE_INSET: f32 = 12.0;
+        const RESIZE_INSET: f32 = 2.0;
+        const TOLERANCE: f32 = 2.0;
+        let ctx = Context::default();
+        let palette = Palette::dark();
+        let id = "resizable-modal-test";
+        let panel_id = Id::unique("wassh-modal").with(id);
+        let resize_to = std::cell::Cell::new(None);
+        let frame = |events, title, size| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SCREEN_SIZE)),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_pass(input, |ctx| {
+                assert!(
+                    resizable_modal(ctx, id, &palette, title, size, resize_to.take(), |ui| {
+                        ui.label("Loading…");
+                    })
+                    .is_open()
+                );
+                assert!(modal_shown(ctx));
+            });
+            output.drop_without_applying_deltas();
+            ctx.memory(|memory| memory.area_rect(panel_id))
+                .expect("modal window")
+        };
+        let pointer_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(Vec::new(), "First document", DEFAULT_SIZE);
+        let initial = frame(Vec::new(), "First document", DEFAULT_SIZE);
+        assert!(initial.width() >= DEFAULT_SIZE.x - TOLERANCE, "{initial:?}");
+        assert!(
+            initial.height() >= DEFAULT_SIZE.y - TOLERANCE,
+            "{initial:?}"
+        );
+        resize_to.set(Some(FITTED_SIZE));
+        frame(Vec::new(), "First document", DEFAULT_SIZE);
+        let initial = frame(Vec::new(), "First document", DEFAULT_SIZE);
+        assert!(
+            (initial.size() - FITTED_SIZE).length() <= TOLERANCE,
+            "{initial:?}"
+        );
+        let title_pos = egui::pos2(initial.center().x, initial.top() + TITLE_INSET);
+        frame(
+            vec![
+                egui::Event::PointerMoved(title_pos),
+                pointer_button(title_pos, true),
+            ],
+            "First document",
+            DEFAULT_SIZE,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(title_pos + DRAG_OFFSET)],
+            "First document",
+            DEFAULT_SIZE,
+        );
+        let moved = frame(
+            vec![pointer_button(title_pos + DRAG_OFFSET, false)],
+            "First document",
+            DEFAULT_SIZE,
+        );
+        assert!(
+            (moved.min - initial.min - DRAG_OFFSET).length() <= TOLERANCE,
+            "{initial:?} -> {moved:?}"
+        );
+        let corner = moved.max - Vec2::splat(RESIZE_INSET);
+        frame(
+            vec![
+                egui::Event::PointerMoved(corner),
+                pointer_button(corner, true),
+            ],
+            "First document",
+            DEFAULT_SIZE,
+        );
+        frame(
+            vec![egui::Event::PointerMoved(corner + RESIZE_OFFSET)],
+            "First document",
+            DEFAULT_SIZE,
+        );
+        let resized = frame(
+            vec![pointer_button(corner + RESIZE_OFFSET, false)],
+            "First document",
+            DEFAULT_SIZE,
+        );
+        assert!(
+            (resized.size() - moved.size() - RESIZE_OFFSET).length() <= TOLERANCE,
+            "{moved:?} -> {resized:?}"
+        );
+        let output = ctx.run_pass(egui::RawInput::default(), |_| {});
+        output.drop_without_applying_deltas();
+        let reopened = frame(Vec::new(), "Another document", DEFAULT_SIZE);
+        assert!(
+            (reopened.min - resized.min).length() <= TOLERANCE,
+            "{resized:?} -> {reopened:?}"
+        );
+        assert!(
+            (reopened.size() - resized.size()).length() <= TOLERANCE,
+            "{resized:?} -> {reopened:?}"
+        );
     }
 }

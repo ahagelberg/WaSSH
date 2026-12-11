@@ -409,7 +409,7 @@ pub struct SlashCommand {
     pub description: &'static str,
 }
 
-/// The command the Compact button runs.
+/// Slash command for compacting the conversation.
 const COMPACT_COMMAND: SlashCommand = SlashCommand {
     name: "compact",
     label: "/compact",
@@ -3049,7 +3049,9 @@ summary."
                     if !text.trim().is_empty() {
                         let turn = &mut parsed[index];
                         let version = turn.fingerprint;
-                        assistant_bubble(ui, palette, &turn.blocks, &mut turn.laid, version);
+                        ui.push_id(("assistant-turn", index), |ui| {
+                            assistant_bubble(ui, palette, &turn.blocks, &mut turn.laid, version);
+                        });
                     }
                     if *stopped {
                         ui.label(
@@ -6888,6 +6890,7 @@ impl Plugin for AiAgent {
         // Alt+Enter queues the message for after the run instead of injecting it.
         let mut queue = false;
         let mut command: Option<SlashCommand> = None;
+        let mut compact_clicked = false;
         let mut prompts = PromptAnswers::default();
         // The main conversation's request comes first; a sub-agent's is shown when the
         // main one has nothing to answer.
@@ -7115,7 +7118,6 @@ impl Plugin for AiAgent {
                 };
                 let (chosen_provider, chosen_model, action_clicked) = {
                     let mut plan_mode = self.agent.plan;
-                    let mut compact_clicked = false;
                     let provider_options: Vec<(usize, &str)> = self
                         .providers
                         .iter()
@@ -7232,9 +7234,6 @@ impl Plugin for AiAgent {
                     .inner;
                     if plan_mode != self.agent.plan {
                         self.agent.plan = plan_mode;
-                    }
-                    if compact_clicked {
-                        command = Some(COMPACT_COMMAND);
                     }
                     chosen
                 };
@@ -7403,7 +7402,9 @@ impl Plugin for AiAgent {
         {
             command = Some(exact);
         }
-        if let Some(command) = command {
+        if compact_clicked {
+            self.compact_now(context.settings, &context.host_label);
+        } else if let Some(command) = command {
             self.run_command(command, context.settings, &context.host_label);
         } else if submit && self.summary.is_none() && !self.draft.trim().is_empty() {
             // Say why nothing would go out instead of dropping the message silently.
@@ -10089,7 +10090,9 @@ mod tests {
     }
 
     #[test]
-    fn compact_command_folds_a_chat_when_requested() {
+    fn compact_button_preserves_the_draft_and_compact_command_consumes_itself() {
+        const DRAFT: &str = "Check the logs next.\nKeep this unfinished prompt.";
+        const SUMMARY: &str = "Earlier questions were reviewed.";
         let (base_url, _requests) = provider("", "{\"data\":[]}");
         let mut settings: serde_json::Map<String, Value> = [(
             PROVIDERS_KEY.to_owned(),
@@ -10117,17 +10120,34 @@ mod tests {
             "a short chat stays below the default context window"
         );
 
-        // Asking for it folds the older part, and says so when there is nothing to fold.
-        plugin.run_command(COMPACT_COMMAND, &settings, "dev");
-        assert!(plugin.summary.is_some(), "/compact did not start a summary");
-        plugin.summary = None;
+        plugin.draft = DRAFT.to_owned();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let compact = rows
+            .iter()
+            .find(|(_, _, text)| text == COMPACT_LABEL)
+            .cloned()
+            .expect("Compact button");
+        frame(&mut plugin, &mut settings, &ctx, click(compact));
+        assert_eq!(plugin.draft, DRAFT, "Compact cleared the unfinished prompt");
+        let (mode, cut, _) = plugin.summary.take().expect("Compact starts a summary");
+        let (sender, events) = std::sync::mpsc::channel();
+        plugin.summary = Some((mode, cut, events));
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert_eq!(plugin.draft, DRAFT, "compacting cleared the unfinished prompt");
+        sender.send(Ok(SUMMARY.to_owned())).expect("summary result");
+        plugin.poll_summary();
+        assert_eq!(plugin.agent.compacted, [SUMMARY]);
+        assert_eq!(plugin.draft, DRAFT, "finishing compaction cleared the prompt");
         let mut fresh = AiAgent {
             providers: plugin.providers.clone(),
             model: plugin.model.clone(),
+            draft: "/compact".to_owned(),
             ..AiAgent::default()
         };
         assert!(fresh.agent.push_user("only question", UserMeta::default()));
         fresh.run_command(COMPACT_COMMAND, &settings, "dev");
+        assert!(fresh.draft.is_empty(), "the submitted command was not consumed");
         assert!(fresh.summary.is_none(), "a short chat was folded anyway");
         assert!(
             fresh
@@ -10342,7 +10362,12 @@ mod tests {
                         let limit = right.min(clipped.clip_rect.right());
                         assert!(rect.rect.right() <= limit, "bubble exceeds pane: {:?} > {limit}", rect.rect);
                     }
-                    egui::Shape::Text(text) if text.galley.text().contains("long-path") || text.galley.text().contains("long-line") => {
+                    egui::Shape::Text(text) if text.galley.text().contains("long-path") => {
+                        found += 1;
+                        assert!(clipped.clip_rect.right() <= right, "code viewport exceeds pane: {:?}", clipped.clip_rect);
+                        assert_eq!(text.galley.rows.len(), 1, "preformatted text must scroll, not wrap");
+                    }
+                    egui::Shape::Text(text) if text.galley.text().contains("long-line") => {
                         found += 1;
                         let limit = right.min(clipped.clip_rect.right());
                         assert!(text.pos.x + text.galley.size().x <= limit, "text exceeds pane: {:?} > {limit}", text.pos.x + text.galley.size().x);
@@ -12198,6 +12223,27 @@ mod tests {
             !rows.iter().any(|(_, _, text)| text.contains("use of")),
             "the pane paints an id clash: {rows:?}"
         );
+    }
+
+    #[test]
+    fn assistant_messages_do_not_share_preformatted_widget_ids() {
+        let mut plugin = AiAgent::default();
+        let text = "```text\nfirst block\n```\n\n```text\nsecond block\n```\n\n| Name | State |\n| --- | --- |\n| api | up |";
+        for _ in 0..2 {
+            plugin.agent.turns.push(Turn::Assistant {
+                text: text.to_owned(),
+                stopped: false,
+            });
+        }
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            assert!(
+                !rows.iter().any(|(_, _, text)| text.contains("use of")),
+                "the pane paints an id clash: {rows:?}"
+            );
+        }
     }
 
     #[test]
