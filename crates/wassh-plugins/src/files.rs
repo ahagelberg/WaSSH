@@ -940,13 +940,14 @@ impl Files {
         preview: Option<&ImagePreviewDisplay>,
     ) {
         let ctx = ui.ctx();
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.dialog.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.viewer = None;
             self.image_preview = None;
             self.image_fullscreen = false;
             return;
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::Backspace))
+        if self.dialog.is_none()
+            && ctx.input(|input| input.key_pressed(egui::Key::Backspace))
             && let Some(entry) = self.previous_image(&viewer.path)
         {
             self.viewer = Some(Viewer {
@@ -958,7 +959,8 @@ impl Files {
             self.image_preview = None;
             return;
         }
-        if ctx.input(|input| input.key_pressed(egui::Key::Space))
+        if self.dialog.is_none()
+            && ctx.input(|input| input.key_pressed(egui::Key::Space))
             && let Some(entry) = self.next_image(&viewer.path)
         {
             self.viewer = Some(Viewer {
@@ -1364,7 +1366,11 @@ impl Plugin for Files {
         // while the pointer is over the table, and the key is consumed so the
         // terminal behind the pane never sees it (`forward_input` runs after the
         // panes are drawn).
-        if connected && !self.selected.is_empty() && ui.rect_contains_pointer(table_rect) {
+        if connected
+            && self.viewer.is_none()
+            && !self.selected.is_empty()
+            && ui.rect_contains_pointer(table_rect)
+        {
             if ui
                 .ctx()
                 .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
@@ -1401,11 +1407,13 @@ impl Plugin for Files {
         if let Some(clicked) = self.context_menu(ui, &palette, &listing) {
             intent = Some(clicked);
         }
-        if let Some(dialog) = self.dialog.clone() {
-            self.show_dialog(ui, &palette, access, dialog);
-        }
         if self.viewer.is_some() {
             self.show_viewer(ui, &palette, access);
+        }
+        // The viewer asks for the deletion of the file it shows, so its dialog is drawn
+        // last and sits above the viewer's own window.
+        if let Some(dialog) = self.dialog.clone() {
+            self.show_dialog(ui, &palette, access, dialog);
         }
         if let Some(directory) = self.picker.clone() {
             self.show_picker(ui, &palette, access, directory);
@@ -2983,6 +2991,7 @@ impl Files {
     }
 
     /// The file viewer: text, hex dump, image or PDF preview, with a download button.
+    /// Delete on an image asks the pane's own delete dialog before removing the file.
     fn show_viewer(&mut self, ui: &mut Ui, palette: &Palette, access: &mut dyn SessionAccess) {
         let Some(viewer) = self.viewer.clone() else {
             return;
@@ -3023,13 +3032,22 @@ impl Files {
         };
         let mut mode = viewer.mode.unwrap_or(default_mode);
         let advance_image = mode == ViewerMode::Image
+            && self.dialog.is_none()
             && ui.ctx().input(|input| input.key_pressed(egui::Key::Space));
         let retreat_image = mode == ViewerMode::Image
+            && self.dialog.is_none()
             && ui
                 .ctx()
                 .input(|input| input.key_pressed(egui::Key::Backspace));
+        let delete_image = mode == ViewerMode::Image
+            && ui
+                .ctx()
+                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
         let enter_pressed = ui.ctx().input(|input| input.key_pressed(egui::Key::Enter));
-        let enter_fullscreen = mode == ViewerMode::Image && !self.image_fullscreen && enter_pressed;
+        let enter_fullscreen = mode == ViewerMode::Image
+            && !self.image_fullscreen
+            && self.dialog.is_none()
+            && enter_pressed;
         let image_preview = if mode == ViewerMode::Image {
             content.as_ref().and_then(|content| {
                 if content.truncated {
@@ -3053,8 +3071,14 @@ impl Files {
         } else {
             None
         };
+        if delete_image && self.dialog.is_none() {
+            self.dialog = Some(FileDialog::Delete {
+                targets: vec![(viewer.path.clone(), false)],
+                focus_confirmation: true,
+            });
+        }
         if self.image_fullscreen {
-            if enter_pressed {
+            if enter_pressed && self.dialog.is_none() {
                 self.image_fullscreen = false;
             } else {
                 self.show_fullscreen_image(ui, &viewer, image_preview.as_ref());
@@ -3348,7 +3372,8 @@ impl Files {
                 });
             },
         );
-        if close || response.dismissed {
+        if close || (response.dismissed && self.dialog.is_none()) {
+            self.dialog = None;
             self.viewer = None;
             self.image_preview = None;
             self.pdf_preview = None;
@@ -3537,6 +3562,22 @@ impl Files {
                 }
             }
             FileDialog::Delete { targets, .. } => {
+                let viewed = self
+                    .viewer
+                    .as_ref()
+                    .filter(|viewer| targets.iter().any(|(path, _)| path == &viewer.path))
+                    .map(|viewer| viewer.path.clone());
+                // The listing still holds the file being deleted, so the image after it is
+                // the one the viewer shows next.
+                let next = viewed
+                    .as_deref()
+                    .and_then(|path| self.next_image(path))
+                    .map(|entry| Viewer {
+                        path: entry.path.clone(),
+                        name: entry.name.clone(),
+                        total: Some(entry.size),
+                        mode: Some(ViewerMode::Image),
+                    });
                 for (path, is_dir) in &targets {
                     access.remove(path, *is_dir);
                 }
@@ -3545,6 +3586,11 @@ impl Files {
                     false,
                 ));
                 self.selected.clear();
+                if viewed.is_some() {
+                    self.viewer = next;
+                    self.image_preview = None;
+                    self.image_fullscreen = false;
+                }
             }
         }
     }
@@ -4403,6 +4449,17 @@ mod tests {
         ]
     }
 
+    /// A key press with no modifiers.
+    fn key_event(key: egui::Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
     /// Runs frames against one context, so hover and double-click state carry
     /// over between clicks the way they do on screen.
     struct PointerHarness {
@@ -4695,6 +4752,29 @@ mod tests {
                 entry("readme.txt", false, 2048, 0o644, 1_700_000_100),
                 entry(".hidden", false, 10, 0o600, 1_700_000_200),
             ],
+        }
+    }
+
+    /// Images with a file between them, so "the next image" skips it.
+    fn image_listing() -> SftpListing {
+        SftpListing {
+            path: "/home/dev".to_owned(),
+            entries: vec![
+                entry("a.png", false, 1, 0o644, 1),
+                entry("b.txt", false, 1, 0o644, 1),
+                entry("c.webp", false, 1, 0o644, 1),
+                entry("d.jpg", false, 1, 0o644, 1),
+            ],
+        }
+    }
+
+    /// The viewer opened on the image `name` in `/home/dev`.
+    fn image_viewer(name: &str) -> Viewer {
+        Viewer {
+            name: name.to_owned(),
+            path: format!("/home/dev/{name}"),
+            total: Some(1),
+            mode: Some(ViewerMode::Image),
         }
     }
 
@@ -6007,6 +6087,85 @@ mod tests {
         );
         assert!(plugin.viewer.is_none());
         assert!(plugin.image_preview.is_none());
+    }
+
+    #[test]
+    fn the_delete_key_in_the_image_viewer_asks_before_removing_the_file() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(image_listing()),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(image_viewer("a.png"));
+        let mut pointer = PointerHarness::new();
+
+        pointer.frame(&mut plugin, &mut access, Vec::new());
+        pointer.frame(&mut plugin, &mut access, key_event(egui::Key::Delete));
+        match plugin.dialog.clone() {
+            Some(FileDialog::Delete { targets, .. }) => {
+                assert_eq!(targets, [("/home/dev/a.png".to_owned(), false)]);
+            }
+            other => panic!("expected the delete dialog, got {other:?}"),
+        }
+        assert!(access.removed.is_empty(), "nothing is removed yet");
+
+        // Escape cancels the dialog and leaves the viewer showing the file.
+        pointer.frame(&mut plugin, &mut access, key_event(egui::Key::Escape));
+        assert!(plugin.dialog.is_none());
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/a.png")
+        );
+    }
+
+    #[test]
+    fn confirming_deletion_from_the_image_viewer_opens_the_next_image() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(image_listing()),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(image_viewer("a.png"));
+        let mut pointer = PointerHarness::new();
+
+        pointer.frame(&mut plugin, &mut access, Vec::new());
+        pointer.frame(&mut plugin, &mut access, key_event(egui::Key::Delete));
+        pointer.frame(&mut plugin, &mut access, key_event(egui::Key::Enter));
+        assert_eq!(access.removed, [("/home/dev/a.png".to_owned(), false)]);
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/c.webp")
+        );
+    }
+
+    #[test]
+    fn the_delete_key_asks_before_removing_the_fullscreen_image() {
+        let mut plugin = Files::default();
+        let mut access = FakeAccess {
+            listing: Some(image_listing()),
+            ..FakeAccess::default()
+        };
+        plugin.viewer = Some(image_viewer("c.webp"));
+        plugin.image_fullscreen = true;
+        let mut pointer = PointerHarness::new();
+
+        pointer.frame(&mut plugin, &mut access, Vec::new());
+        pointer.frame(&mut plugin, &mut access, key_event(egui::Key::Delete));
+        match plugin.dialog.clone() {
+            Some(FileDialog::Delete { targets, .. }) => {
+                assert_eq!(targets, [("/home/dev/c.webp".to_owned(), false)]);
+            }
+            other => panic!("expected the delete dialog, got {other:?}"),
+        }
+        assert!(plugin.image_fullscreen, "the dialog closes over the image");
+
+        pointer.frame(&mut plugin, &mut access, key_event(egui::Key::Enter));
+        assert_eq!(access.removed, [("/home/dev/c.webp".to_owned(), false)]);
+        assert_eq!(
+            plugin.viewer.as_ref().map(|viewer| viewer.path.as_str()),
+            Some("/home/dev/d.jpg")
+        );
+        assert!(!plugin.image_fullscreen);
     }
 
     #[test]
