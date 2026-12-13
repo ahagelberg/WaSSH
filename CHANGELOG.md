@@ -4,6 +4,10 @@
 
 ### Added
 
+- Start multiple AI chats on the same host from one pane. Each chat uses its own terminal
+  and keeps running when you switch chats; the chat list shows which runs need an answer.
+  Separate terminals are available for local, Telnet, and SSH sessions that can authenticate
+  without an interactive prompt.
 - Remote folders can be mounted on Linux. The **Mounts** pane runs the system's `sshfs` and
   mounts a host's folder at a directory you choose, instead of asking for WinFsp and a drive
   letter: the pane names the driver of the platform it is on, offers an install button only

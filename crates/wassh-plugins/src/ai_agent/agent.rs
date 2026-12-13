@@ -1171,6 +1171,23 @@ impl Agent {
         }
     }
 
+    /// Keep the host's data and configured policy with the pane as it changes chats.
+    pub fn swap_host_context(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.now_ms, &mut other.now_ms);
+        std::mem::swap(&mut self.map, &mut other.map);
+        std::mem::swap(&mut self.system, &mut other.system);
+        std::mem::swap(&mut self.app_allow, &mut other.app_allow);
+        std::mem::swap(&mut self.app_deny, &mut other.app_deny);
+        std::mem::swap(&mut self.host_allow, &mut other.host_allow);
+        std::mem::swap(&mut self.host_deny, &mut other.host_deny);
+        std::mem::swap(&mut self.judge_mode, &mut other.judge_mode);
+        std::mem::swap(&mut self.tools, &mut other.tools);
+        std::mem::swap(&mut self.permissions, &mut other.permissions);
+        std::mem::swap(&mut self.reach_allow, &mut other.reach_allow);
+        std::mem::swap(&mut self.reach_deny, &mut other.reach_deny);
+        std::mem::swap(&mut self.max_subagents, &mut other.max_subagents);
+    }
+
     /// Whether a frame has work to do: a reply streaming in, a tool running, a connection
     /// opening, a reply owed, a spawn the pane has not launched, or text and answers waiting
     /// to join the history.
@@ -1183,6 +1200,16 @@ impl Agent {
             || self.spawn_request.is_some()
             || !self.injected.is_empty()
             || !self.pending_reports.is_empty()
+    }
+
+    pub fn background_running(&self) -> bool {
+        self.background.iter().any(|script| script.result.is_none())
+    }
+
+    pub fn background_needs_poll(&self) -> bool {
+        self.background
+            .iter()
+            .any(|script| script.result.is_none() && !script.agent.needs_user())
     }
 
     /// Whether a reply or tool is in flight, or another host is being reached.
@@ -1372,21 +1399,22 @@ impl Agent {
             Some(Turn::User { text, .. }) if !self.blocked() => text.clone(),
             _ => return None,
         };
-        // Turns and provider messages line up one user turn per user message.
+        // The provider also sees internal notes, reports and pictures as user messages.
+        // Match the prompt's text and occurrence, not its position among all user messages.
         let wanted = self.turns[..index]
             .iter()
-            .filter(|turn| matches!(turn, Turn::User { .. }))
+            .filter(|turn| matches!(turn, Turn::User { text: earlier, .. } if earlier == &text))
             .count();
-        if let Some(cut) = self
+        let cut = self
             .history
             .iter()
             .enumerate()
-            .filter(|(_, message)| matches!(message, ApiMessage::User { .. }))
-            .nth(wanted)
-            .map(|(position, _)| position)
-        {
-            self.history.truncate(cut);
-        }
+            .filter_map(|(position, message)| match message {
+                ApiMessage::User { content, .. } if content == &text => Some(position),
+                _ => None,
+            })
+            .nth(wanted)?;
+        self.history.truncate(cut);
         self.turns.truncate(index);
         self.error = None;
         self.needs_reply = false;
@@ -6893,6 +6921,39 @@ mod tests {
             None,
             "there is nothing left to rewind to"
         );
+    }
+
+    #[test]
+    fn rewinding_a_repeated_prompt_keeps_the_earlier_copy() {
+        let mut agent = Agent::new();
+        assert!(agent.push_user("try again", UserMeta::default()));
+        agent.history.push(ApiMessage::User {
+            content: VERIFICATION_NOTICE.to_owned(),
+            images: Vec::new(),
+        });
+        let index = agent.turns.len();
+        assert!(agent.push_user("try again", UserMeta::default()));
+
+        assert_eq!(agent.rewind_to(index).as_deref(), Some("try again"));
+        assert_eq!(agent.history.len(), 2);
+        assert!(matches!(
+            agent.history.last(),
+            Some(ApiMessage::User { content, .. }) if content == VERIFICATION_NOTICE
+        ));
+    }
+
+    #[test]
+    fn rewinding_a_prompt_missing_from_history_leaves_the_chat_untouched() {
+        let mut agent = Agent::new();
+        assert!(agent.push_user("first", UserMeta::default()));
+        agent.turns.push(Turn::User {
+            text: "transcript only".to_owned(),
+            meta: UserMeta::default(),
+        });
+
+        assert_eq!(agent.rewind_to(1), None);
+        assert_eq!(agent.turns.len(), 2);
+        assert_eq!(agent.history.len(), 1);
     }
 
     #[test]

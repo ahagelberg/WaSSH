@@ -185,6 +185,17 @@ pub trait TerminalAccess {
 
     /// Whether the shell has gone away (the pane shows "Closed").
     fn is_closed(&self) -> bool;
+
+    /// Open an independent terminal for an AI chat, when supported by the host app.
+    fn open_chat_terminal(&self) -> Result<Option<Box<dyn ChatTerminal>>, String> {
+        Ok(None)
+    }
+}
+
+/// A terminal owned by one chat, not by the visible tab.
+pub trait ChatTerminal: SessionAccess {
+    /// Pump the connection, shell output and pending tool requests.
+    fn poll_terminal(&mut self) -> Result<SessionStatus, String>;
 }
 
 /// Everything a pane can ask the live session to do.

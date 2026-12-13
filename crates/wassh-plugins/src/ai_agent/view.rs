@@ -8,6 +8,7 @@
 use std::sync::mpsc::Receiver;
 
 use egui::Ui;
+use image::ImageEncoder;
 use serde_json::{Value, json};
 use wassh_core::{Palette, RADIUS, SessionStatus};
 use wassh_core::HeaderHealth;
@@ -19,7 +20,7 @@ use wassh_ui::widgets::{
 
 use super::agent::{
     Agent, AgentQuestion, Phase, SUMMARY_SYSTEM_PROMPT, Subagent, SubagentEnd, SubagentState,
-    ToolSettings, Turn, UsageLog, UserMeta, Waiting, announce_wait, end_subagent,
+    ToolSettings, Turn, UsageLog, UserMeta, Waiting,
     history_from_json, history_to_json, subagents_from_json, subagents_to_json, turns_from_json,
     turns_to_json,
 };
@@ -44,7 +45,7 @@ use super::scopes::{self, Loaded};
 use super::settings_ui::{PROVIDERS_KEY, provider_secret_field};
 use super::tools;
 use wassh_ui::to_color32;
-use crate::plugin::{Plugin, PluginContext};
+use crate::plugin::{ChatTerminal, Plugin, PluginContext, SessionAccess};
 use crate::{PluginId, PluginManifest};
 
 /// Key the conversation is stored under.
@@ -387,6 +388,9 @@ const THINKING_DOT_MS: u64 = 400;
 const THINKING_DOT_COUNT: usize = 3;
 /// Caption of the file-attach button.
 const ATTACH_GLYPH: &str = "📎";
+const CLIPBOARD_IMAGE_NAME: &str = "Clipboard image.png";
+/// Bound the raw pixels buffered before PNG encoding.
+const MAX_CLIPBOARD_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
 /// Caption of the terminal-context toggle.
 ///
 /// ASCII on purpose: the bundled fonts have no glyph for a symbol like "⌁", so it drew as
@@ -491,10 +495,10 @@ pub fn parse_slash_input(raw: &str) -> Option<SlashInput> {
     })
 }
 
-/// One file the user attached to the next message.
+/// One file or clipboard image the user attached to the next message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
-    /// Path on this machine.
+    /// Path on this machine, or the name of a clipboard image.
     pub path: String,
     /// Its text, empty when the file is an image.
     pub text: String,
@@ -531,6 +535,7 @@ type SummaryJob = (SummaryMode, usize, Receiver<Result<String, String>>);
 type TitleJob = Receiver<Result<String, String>>;
 
 /// A previous conversation, kept so the user can go back to it.
+#[derive(Default)]
 pub struct StoredChat {
     /// Digest of its first prompt, written by the model.
     pub title: String,
@@ -541,26 +546,32 @@ pub struct StoredChat {
     title_prompt: Option<String>,
     /// Digest being written for this chat.
     title_job: Option<TitleJob>,
-    /// The transcript.
-    pub turns: Vec<Turn>,
-    /// The provider history.
-    pub history: Vec<super::protocol::ApiMessage>,
-    /// Sub-agents it started, which may still be working.
-    pub subagents: Vec<Subagent>,
-    /// Working directory it ended in.
-    pub cwd: String,
+    /// The conversation, including any running reply and pending tools.
+    agent: Agent,
+    queued: Vec<Queued>,
     /// Model it used.
     pub model: String,
     /// Provider id it used.
     pub provider: String,
-    /// Summaries of the parts of it that were compacted away, oldest first.
-    pub compacted: Vec<String>,
-    /// Scopes it carried tools from.
-    pub loaded: Loaded,
-    /// Whether it was a Plan-mode chat, which only reads.
-    pub plan: bool,
-    /// Every request it was billed for.
-    pub usage: super::agent::UsageLog,
+    terminal: ChatConnection,
+    summary: Option<SummaryJob>,
+    compact_auto: bool,
+    compact_failed: bool,
+    map_rebuild: bool,
+    map_deep_wanted: bool,
+    map_deep: Option<MapRun>,
+    map_pass_after_scan: bool,
+    scratch_used: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+enum ChatConnection {
+    #[default]
+    Unopened,
+    Shared,
+    Private(std::rc::Rc<std::cell::RefCell<Box<dyn ChatTerminal>>>),
+    Unavailable,
 }
 
 /// A message typed while a run was in flight.
@@ -788,6 +799,7 @@ fn compact_tokens(count: u32) -> String {
 pub struct AiAgent {
     /// Conversation and tool loop.
     agent: Agent,
+    terminal: ChatConnection,
     /// Conversations set aside by "New chat", newest last.
     chats: Vec<StoredChat>,
     /// Providers the user can chat through.
@@ -956,6 +968,7 @@ impl Default for AiAgent {
     fn default() -> Self {
         Self {
             agent: Agent::new(),
+            terminal: ChatConnection::default(),
             chats: Vec::new(),
             providers: Vec::new(),
             provider: 0,
@@ -1287,6 +1300,11 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
 }
 
 impl AiAgent {
+    fn replace_agent(&mut self, mut agent: Agent) -> Agent {
+        self.agent.swap_host_context(&mut agent);
+        std::mem::replace(&mut self.agent, agent)
+    }
+
     /// Move the live conversation into the shape the chat list keeps.
     fn stored_chat(&mut self) -> StoredChat {
         let title = self.title();
@@ -1301,16 +1319,20 @@ impl AiAgent {
             // that follows it.
             title_prompt: self.title_prompt.take(),
             title_job: self.title_job.take(),
-            turns: std::mem::take(&mut self.agent.turns),
-            history: std::mem::take(&mut self.agent.history),
-            subagents: std::mem::take(&mut self.agent.subagents),
-            cwd: std::mem::take(&mut self.agent.cwd),
+            agent: self.replace_agent(Agent::default()),
+            queued: std::mem::take(&mut self.queued),
+            terminal: std::mem::take(&mut self.terminal),
             model: self.model.clone(),
             provider,
-            compacted: std::mem::take(&mut self.agent.compacted),
-            loaded: std::mem::take(&mut self.agent.loaded),
-            plan: self.agent.plan,
-            usage: std::mem::take(&mut self.agent.usage),
+            summary: self.summary.take(),
+            compact_auto: std::mem::take(&mut self.compact_auto),
+            compact_failed: std::mem::take(&mut self.compact_failed),
+            map_rebuild: std::mem::take(&mut self.map_rebuild),
+            map_deep_wanted: std::mem::take(&mut self.map_deep_wanted),
+            map_deep: self.map_deep.take(),
+            map_pass_after_scan: std::mem::take(&mut self.map_pass_after_scan),
+            scratch_used: std::mem::take(&mut self.scratch_used),
+            error: self.error.take(),
         }
     }
 
@@ -1321,35 +1343,48 @@ impl AiAgent {
         }
         let current = self.stored_chat();
         self.chats.push(current);
-        let over = self.chats.len().saturating_sub(CONVERSATIONS_PER_HOST_MAX);
-        if over > 0 {
-            for chat in self.chats.drain(..over) {
-                for mut sub in chat.subagents {
-                    if sub.running() {
-                        sub.agent.stop();
-                    }
-                }
-            }
+        self.conversation_saved = None;
+        while self.chats.len() > CONVERSATIONS_PER_HOST_MAX {
+            let Some((index, _)) = self
+                .chats
+                .iter()
+                .enumerate()
+                .filter(|(_, chat)| !chat.in_flight())
+                .min_by_key(|(_, chat)| chat.created)
+            else {
+                break;
+            };
+            self.chats.remove(index);
         }
     }
 
     /// Drop the live conversation, keeping whatever the composer holds.
     fn reset_chat(&mut self) {
-        self.agent.clear();
+        self.replace_agent(Agent::new());
+        self.terminal = ChatConnection::Unopened;
+        self.summary = None;
+        self.compact_auto = false;
         self.error = None;
         self.generated_title = None;
         self.title_job = None;
         self.title_prompt = None;
         self.created = self.agent.now_ms;
         self.questions = QuestionWizard::default();
+        self.sudo.clear();
+        self.sudo_focused = None;
+        self.host_password.clear();
+        self.host_focused = None;
         self.editing = None;
         self.renaming = None;
         self.compact_failed = false;
         self.queued.clear();
         self.parsed_sub.clear();
         // A pass belongs to the conversation that started it.
+        self.map_rebuild = false;
+        self.map_deep_wanted = false;
         self.map_deep = None;
         self.map_pass_after_scan = false;
+        self.scratch_used = false;
     }
 
     /// Set the live conversation aside and start an empty one, in the conversation view.
@@ -1364,30 +1399,48 @@ impl AiAgent {
         if index >= self.chats.len() {
             return;
         }
-        let chat = if self.agent.turns.is_empty() {
+        let mut chat = if self.agent.turns.is_empty() {
             self.chats.remove(index)
         } else {
             let current = self.stored_chat();
             std::mem::replace(&mut self.chats[index], current)
         };
-        self.agent.clear();
-        let digest = is_digest(&chat.title, &chat.turns);
-        self.agent.turns = chat.turns;
-        self.agent.history = chat.history;
-        self.agent.adopt_subagents(chat.subagents);
-        self.agent.cwd = chat.cwd;
-        self.agent.compacted = chat.compacted;
-        self.agent.loaded = chat.loaded;
-        self.agent.plan = chat.plan;
-        self.agent.usage = chat.usage;
+        if chat.model.is_empty() {
+            chat.model.clone_from(&self.model);
+        }
+        self.activate_chat(chat);
+        self.conversation_saved = None;
+        self.attachments.clear();
+        self.editing = None;
+        self.renaming = None;
+        self.questions = QuestionWizard::default();
+        self.sudo.clear();
+        self.sudo_focused = None;
+        self.host_password.clear();
+        self.host_focused = None;
+        self.view = ChatView::Chat;
+    }
+
+    fn activate_chat(&mut self, chat: StoredChat) {
+        let digest = is_digest(&chat.title, &chat.agent.turns);
+        self.replace_agent(chat.agent);
+        self.queued = chat.queued;
+        self.terminal = chat.terminal;
+        self.summary = chat.summary;
+        self.compact_auto = chat.compact_auto;
+        self.compact_failed = chat.compact_failed;
+        self.map_rebuild = chat.map_rebuild;
+        self.map_deep_wanted = chat.map_deep_wanted;
+        self.map_deep = chat.map_deep;
+        self.map_pass_after_scan = chat.map_pass_after_scan;
+        self.scratch_used = chat.scratch_used;
+        self.error = chat.error;
         self.created = chat.created;
         self.generated_title = digest.then(|| chat.title.clone());
         // A digest this chat was still waiting for goes on being written here.
         self.title_prompt = chat.title_prompt;
         self.title_job = chat.title_job;
-        if !chat.model.is_empty() {
-            self.model = chat.model;
-        }
+        self.model = chat.model;
         if let Some(position) = self
             .providers
             .iter()
@@ -1395,15 +1448,6 @@ impl AiAgent {
         {
             self.provider = position;
         }
-        self.attachments.clear();
-        self.error = None;
-        self.editing = None;
-        self.renaming = None;
-        self.compact_failed = false;
-        self.queued.clear();
-        self.map_deep = None;
-        self.map_pass_after_scan = false;
-        self.view = ChatView::Chat;
     }
 
     /// The provider in use.
@@ -2005,65 +2049,6 @@ far as the task needs, then answer with what you would change, where, and why."
         }
     }
 
-    /// Keep the filed chats' sub-agents working while another chat is open.
-    fn poll_filed_subagents(
-        &mut self,
-        session: &mut Option<&mut dyn crate::plugin::SessionAccess>,
-        settings: &serde_json::Map<String, Value>,
-        host: &str,
-        environment: &str,
-    ) {
-        let Some(provider) = self.active().cloned() else {
-            return;
-        };
-        let api_key = self.keys.get(&provider.id).cloned().unwrap_or_default();
-        let model = self.model.trim().to_owned();
-        let now_ms = self.agent.now_ms;
-        for chat in self.chats.iter_mut() {
-            for index in 0..chat.subagents.len() {
-                if !chat.subagents[index].running() {
-                    continue;
-                }
-                chat.subagents[index].agent.now_ms = now_ms;
-                chat.subagents[index].agent.poll(session);
-                let (waiting, ended) = {
-                    let sub = &mut chat.subagents[index];
-                    let waiting = announce_wait(sub);
-                    let mut ended = None;
-                    // A filed chat's prompts wait until the chat is opened again.
-                    if sub.agent.needs_user() {
-                        // Nothing else to move: the run is parked on the user.
-                    } else if sub.agent.take_needs_reply() {
-                        let request = build_request(
-                            &mut sub.agent,
-                            &provider,
-                            api_key.clone(),
-                            &model,
-                            settings,
-                            host,
-                            environment,
-                        );
-                        sub.agent.start(request);
-                    } else if sub.agent.phase.is_none() && !sub.agent.spawning() {
-                        ended = Some(end_subagent(sub));
-                    }
-                    (waiting, ended)
-                };
-                if let Some(turn) = waiting {
-                    chat.turns.push(turn);
-                }
-                if let Some((turn, report)) = ended {
-                    chat.turns.push(turn);
-                    chat.history
-                        .push(super::protocol::ApiMessage::User {
-                            content: report,
-                            images: Vec::new(),
-                        });
-                }
-            }
-        }
-    }
-
     /// What the pane has to show: the main conversation's request, else a background
     /// script's, else a sub-agent's.
     fn pending_prompts(&self) -> (Prompts, PromptTarget) {
@@ -2129,6 +2114,9 @@ far as the task needs, then answer with what you would change, where, and why."
         if self.providers.is_empty() {
             return Err("No model providers configured — add one in Options.");
         }
+        if self.active().is_none() {
+            return Err("This chat's model provider is no longer configured.");
+        }
         if self.model.trim().is_empty() {
             return Err("Pick a model before sending.");
         }
@@ -2142,9 +2130,9 @@ far as the task needs, then answer with what you would change, where, and why."
     }
 
     /// Ask the model for a digest of `prompt`, if a provider is configured.
-    fn title_request(&self, prompt: &str) -> Option<TitleJob> {
-        let provider = self.active().cloned()?;
-        let model = self.model.clone();
+    fn title_request(&self, provider: &ProviderConfig, model: &str, prompt: &str) -> TitleJob {
+        let provider = provider.clone();
+        let model = model.to_owned();
         let key = self.keys.get(&provider.id).cloned().unwrap_or_default();
         let prompt = prompt.trim().to_owned();
         let (sender, events) = std::sync::mpsc::channel();
@@ -2168,7 +2156,7 @@ far as the task needs, then answer with what you would change, where, and why."
             let result = complete_blocking(&request).map(|completion| completion.text.trim().to_owned());
             let _ = sender.send(result);
         });
-        Some(events)
+        events
     }
 
     /// Collect the digests the model wrote and ask for the next one that is due.
@@ -2177,8 +2165,9 @@ far as the task needs, then answer with what you would change, where, and why."
         if self.title_job.is_none()
             && !self.agent.blocked()
             && let Some(prompt) = self.title_prompt.clone()
-            && let Some(job) = self.title_request(&prompt)
+            && let Some(provider) = self.active()
         {
+            let job = self.title_request(provider, &self.model, &prompt);
             self.title_prompt = None;
             self.title_job = Some(job);
         }
@@ -2200,13 +2189,30 @@ far as the task needs, then answer with what you would change, where, and why."
         }
         // One request at a time, so a list of untitled chats does not burst the provider.
         if self.title_job.is_none()
-            && let Some(index) = self
+            && let Some((index, provider)) = self
                 .chats
                 .iter()
-                .position(|chat| chat.title_prompt.is_some() && chat.title_job.is_none())
+                .enumerate()
+                .filter(|(_, chat)| {
+                    !chat.agent.blocked() && chat.title_prompt.is_some() && chat.title_job.is_none()
+                })
+                .find_map(|(index, chat)| {
+                    let provider = if chat.provider.is_empty() {
+                        self.active()
+                    } else {
+                        self.providers.iter().find(|provider| provider.id == chat.provider)
+                    };
+                    provider.map(|provider| (index, provider))
+                })
             && let Some(prompt) = self.chats[index].title_prompt.clone()
-            && let Some(job) = self.title_request(&prompt)
         {
+            let model = &self.chats[index].model;
+            let model = if model.is_empty() {
+                provider.models.first().map_or("", String::as_str)
+            } else {
+                model
+            };
+            let job = self.title_request(provider, model, &prompt);
             self.chats[index].title_prompt = None;
             self.chats[index].title_job = Some(job);
         }
@@ -2224,6 +2230,9 @@ far as the task needs, then answer with what you would change, where, and why."
     ) {
         if !self.agent.push_user_with_images(message, meta, images) {
             return;
+        }
+        if matches!(self.terminal, ChatConnection::Unavailable) {
+            self.terminal = ChatConnection::Unopened;
         }
         // The first message of a conversation stamps when it was started, for the list's
         // order.
@@ -2491,42 +2500,44 @@ far as the task needs, then answer with what you would change, where, and why."
                         .unwrap_or_default();
                     let stored_title = chat["title"].as_str().unwrap_or_default();
                     let digest = is_digest(stored_title, &turns);
+                    let title = if digest {
+                        stored_title.to_owned()
+                    } else {
+                        prompt_title(&turns).unwrap_or_else(|| DEFAULT_CHAT_TITLE.to_owned())
+                    };
+                    let title_prompt = (!digest)
+                        .then(|| first_prompt(&turns).map(str::to_owned))
+                        .flatten();
+                    let mut agent = Agent::new();
+                    agent.cwd = chat["cwd"].as_str().unwrap_or("/").to_owned();
+                    agent.turns = turns;
+                    agent.history = chat["history"]
+                        .as_array()
+                        .map(|history| history_from_json(history))
+                        .unwrap_or_default();
+                    agent.compacted = match &chat["compacted"] {
+                        Value::Array(sections) => sections
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        Value::String(section) => vec![section.clone()],
+                        _ => Vec::new(),
+                    };
+                    agent.loaded = Loaded::from_json(chat.get("loaded"));
+                    agent.plan = chat["planMode"].as_bool().unwrap_or(false);
+                    agent.usage = UsageLog::from_json(chat.get("usage"));
+                    agent.adopt_subagents(subagents_from_json(chat.get("subagents")));
                     StoredChat {
-                        title: if digest {
-                            stored_title.to_owned()
-                        } else {
-                            prompt_title(&turns).unwrap_or_else(|| DEFAULT_CHAT_TITLE.to_owned())
-                        },
+                        title,
                         // A file written before chats carried their start keeps the order
                         // it stored them in; 0 stays free for "not stamped yet".
                         created: chat["created"].as_u64().unwrap_or(index as u64 + 1),
-                        title_prompt: if digest {
-                            None
-                        } else {
-                            first_prompt(&turns).map(str::to_owned)
-                        },
-                        title_job: None,
-                        cwd: chat["cwd"].as_str().unwrap_or("/").to_owned(),
+                        title_prompt,
                         model: chat["model"].as_str().unwrap_or_default().to_owned(),
                         provider: chat["provider"].as_str().unwrap_or_default().to_owned(),
-                        turns,
-                        history: chat["history"]
-                            .as_array()
-                            .map(|history| history_from_json(history))
-                            .unwrap_or_default(),
-                        compacted: match &chat["compacted"] {
-                            Value::Array(sections) => sections
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect(),
-                            Value::String(section) => vec![section.clone()],
-                            _ => Vec::new(),
-                        },
-                        loaded: Loaded::from_json(chat.get("loaded")),
-                        plan: chat["planMode"].as_bool().unwrap_or(false),
-                        usage: UsageLog::from_json(chat.get("usage")),
-                        subagents: subagents_from_json(chat.get("subagents")),
+                        agent,
+                        ..StoredChat::default()
                     }
                 })
                 .collect();
@@ -2836,20 +2847,7 @@ summary."
         match std::fs::read(path) {
             Ok(bytes) => {
                 if let Some(media_type) = image_media_type(&bytes) {
-                    if self.attached_images().len() >= MAX_IMAGES {
-                        self.report_error(format!(
-                            "At most {MAX_IMAGES} images can be sent in one message."
-                        ));
-                        return;
-                    }
-                    self.attachments.push(Attachment {
-                        path: path.to_owned(),
-                        text: String::new(),
-                        image: Some(ImagePart {
-                            media_type: media_type.to_owned(),
-                            data: bytes,
-                        }),
-                    });
+                    self.attach_image(path, media_type, || Ok(bytes));
                     return;
                 }
                 if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
@@ -2872,6 +2870,92 @@ summary."
             }
             Err(error) => self.report_error(format!("Cannot read {path}: {error}")),
         }
+    }
+
+    fn attach_image(
+        &mut self,
+        name: &str,
+        media_type: &str,
+        load: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) {
+        if self.attachments.len() >= MAX_ATTACHMENTS {
+            self.report_error(format!("At most {MAX_ATTACHMENTS} files can be attached."));
+            return;
+        }
+        if self
+            .attachments
+            .iter()
+            .filter(|item| item.image.is_some())
+            .count()
+            >= MAX_IMAGES
+        {
+            self.report_error(format!(
+                "At most {MAX_IMAGES} images can be sent in one message."
+            ));
+            return;
+        }
+        match load() {
+            Ok(data) if data.len() > MAX_IMAGE_BYTES => {
+                self.report_error(format!("{name} is larger than {MAX_IMAGE_BYTES} bytes."));
+            }
+            Ok(data) => self.attachments.push(Attachment {
+                path: name.to_owned(),
+                text: String::new(),
+                image: Some(ImagePart {
+                    media_type: media_type.to_owned(),
+                    data,
+                }),
+            }),
+            Err(error) => self.report_error(error),
+        }
+    }
+
+    fn paste_images(&mut self, ui: &Ui) {
+        let images = ui.input_mut(|input| {
+            let mut images = Vec::new();
+            input.events.retain(|event| {
+                if let egui::Event::PasteImage(image) = event {
+                    images.push(image.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            images
+        });
+        for image in images {
+            self.attach_image(CLIPBOARD_IMAGE_NAME, "image/png", || {
+                let [width, height] = image.size;
+                let Some(pixels) = width
+                    .checked_mul(height)
+                    .filter(|&pixels| pixels <= MAX_CLIPBOARD_IMAGE_PIXELS)
+                else {
+                    return Err("The clipboard image is too large to attach.".to_owned());
+                };
+                if pixels == 0 || pixels != image.pixels.len() {
+                    return Err("The clipboard image is invalid.".to_owned());
+                }
+                let rgba: Vec<u8> = image
+                    .pixels
+                    .iter()
+                    .flat_map(egui::Color32::to_srgba_unmultiplied)
+                    .collect();
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png)
+                    .write_image(
+                        &rgba,
+                        width as u32,
+                        height as u32,
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .map_err(|error| format!("Cannot encode clipboard image: {error}"))?;
+                Ok(png)
+            });
+        }
+    }
+
+    fn has_prompt(&self) -> bool {
+        !self.draft.trim().is_empty() || self.attachments.iter().any(|item| item.image.is_some())
     }
 
     /// The images the next message carries.
@@ -3288,11 +3372,16 @@ summary."
             self.report_error(EDIT_WHILE_BUSY);
             return;
         }
-        if self.summary.take().is_some() {
-            self.compact_auto = false;
+        if let Err(error) = self.ready() {
+            self.report_error(error);
+            return;
         }
         if self.agent.rewind_to(index).is_none() {
+            self.report_error("Could not edit this message because it is missing from the conversation history.");
             return;
+        }
+        if self.summary.take().is_some() {
+            self.compact_auto = false;
         }
         self.editing = None;
         self.draft.clear();
@@ -3759,6 +3848,7 @@ summary."
         let title = self.title();
         let live = (!self.agent.turns.is_empty()).then(|| ChatSummary {
             title: &title,
+            activity: chat_activity(&self.agent, &self.queued, self.summary.is_some()),
             turns: self.agent.turns.len(),
             model: &self.model,
             cwd: &self.agent.cwd,
@@ -4009,6 +4099,7 @@ fn back_button(ui: &mut Ui, palette: &Palette) -> bool {
 struct ChatSummary<'a> {
     /// Its title.
     title: &'a str,
+    activity: Option<(&'static str, bool)>,
     /// How many turns it holds.
     turns: usize,
     /// The model it used.
@@ -4022,23 +4113,69 @@ struct ChatSummary<'a> {
 }
 
 impl StoredChat {
+    fn needs_poll(&self) -> bool {
+        agent_needs_poll(&self.agent, &self.queued)
+            || self.has_background_summary()
+            || self.map_rebuild
+            || self.map_deep_wanted
+            || self.map_deep.is_some()
+            || self.agent.deep_map_wanted()
+    }
+
+    fn has_background_summary(&self) -> bool {
+        self.summary
+            .as_ref()
+            .is_some_and(|(mode, _, _)| *mode != SummaryMode::Transfer)
+    }
+
+    fn in_flight(&self) -> bool {
+        self.agent.blocked()
+            || self.agent.pending()
+            || self.agent.subagents_running() > 0
+            || self.agent.background_running()
+            || self.summary.is_some()
+            || self.agent.map_scan.is_some()
+            || !self.queued.is_empty()
+    }
+
     /// The row a filed chat shows.
     fn summary(&self) -> ChatSummary<'_> {
         ChatSummary {
             title: &self.title,
-            turns: self.turns.len(),
+            activity: chat_activity(&self.agent, &self.queued, self.summary.is_some()),
+            turns: self.agent.turns.len(),
             model: &self.model,
-            cwd: &self.cwd,
-            subagents: &self.subagents,
-            spent: !self.usage.calls.is_empty()
-                || self.subagents.iter().any(|sub| !sub.agent.usage.calls.is_empty()),
+            cwd: &self.agent.cwd,
+            subagents: &self.agent.subagents,
+            spent: !self.agent.usage.calls.is_empty()
+                || self.agent.subagents.iter().any(|sub| !sub.agent.usage.calls.is_empty()),
         }
     }
 }
 
-/// One loaded scope, as a small quiet tag beside the composer.
-///
-/// Neutral rather than accent-filled: a loaded scope is context the conversation carries,
+fn agent_needs_poll(agent: &Agent, queued: &[Queued]) -> bool {
+    let answering = agent.needs_user()
+        || matches!(agent.host_card(), Some((HostCard::Password, _)));
+    (!answering && agent.pending())
+        || agent.subagents_running() > 0
+        || agent.background_needs_poll()
+        || agent.map_scan.is_some()
+        || (!agent.blocked() && !queued.is_empty())
+}
+
+fn chat_activity(agent: &Agent, queued: &[Queued], summarizing: bool) -> Option<(&'static str, bool)> {
+    if agent.needs_user()
+        || matches!(agent.host_card(), Some((HostCard::Password, _)))
+        || agent.waiting_subagent().is_some()
+        || agent.waiting_background().is_some()
+    {
+        Some(("Needs an answer", true))
+    } else if summarizing || agent_needs_poll(agent, queued) {
+        Some(("Running", false))
+    } else {
+        None
+    }
+}
 
 /// How many sub-agents a chat started, as its card and its header say it.
 fn subagent_note(count: usize) -> String {
@@ -4178,6 +4315,10 @@ fn chat_row(
                     });
                 });
                 ui.add_space(4.0);
+                if let Some((label, needs_answer)) = chat.activity {
+                    let color = if needs_answer { palette.danger } else { palette.accent };
+                    ui.label(egui::RichText::new(label).size(FOOTER_TEXT_SIZE).color(to_color32(color)));
+                }
                 let turns = chat.turns;
                 let model = if chat.model.trim().is_empty() {
                     "No model"
@@ -6036,12 +6177,6 @@ script normally stops after {} seconds of JavaScript.",
         answers
     }
 
-    /// Move the run on by one frame without drawing: the model's replies, the tools it
-    /// asks for, the sub-agents, the map and the messages queued behind it.
-    ///
-    /// The host calls this for a pane whose tab is not on screen too, so every tab's chat
-    /// keeps working at once instead of only the one being looked at. `show` calls it
-    /// before it paints.
     /// Note whether the window has the keyboard, and give a prompt card its field back when
     /// it comes back.
     ///
@@ -6058,6 +6193,7 @@ script normally stops after {} seconds of JavaScript.",
         self.window_focused = focused;
     }
 
+    /// Advance the active chat and filed chats, including when the pane is hidden.
     fn tick(&mut self, context: &mut PluginContext<'_>) {
         // Taken out so the borrow of one field does not block the rest.
         let mut session = context.session.take();
@@ -6070,19 +6206,107 @@ script normally stops after {} seconds of JavaScript.",
             self.view = ChatView::Chat;
         }
         self.apply_settings(context.settings, context.secret(SETTING_WEB_SEARCH_KEY));
-        self.agent.set_remote(context.remote.clone());
         self.poll_models();
         self.refresh_models(context);
         self.agent.now_ms = wassh_core::time::now_ms();
         self.poll_summary();
-        self.poll_chat_title();
         self.poll_picker();
         self.compact_if_needed(context.settings, &context.host_label);
+        self.tick_chat(context, &mut session);
+
+        if self.chats.iter().any(StoredChat::needs_poll) {
+            let foreground_provider = self.provider;
+            let foreground = self.stored_chat();
+            let mut chats = std::mem::take(&mut self.chats);
+            for chat in chats.iter_mut().filter(|chat| chat.needs_poll()) {
+                let chat_provider = chat.provider.clone();
+                let poll_summary = chat.has_background_summary();
+                self.provider = usize::MAX;
+                self.activate_chat(std::mem::take(chat));
+                if poll_summary {
+                    self.poll_summary();
+                }
+                self.tick_chat(context, &mut session);
+                *chat = self.stored_chat();
+                chat.provider = chat_provider;
+            }
+            self.provider = foreground_provider;
+            self.activate_chat(foreground);
+            self.chats = chats;
+        }
+
+        self.poll_chat_title();
+        self.update_caption(context.status);
+        context.session = session;
+        if self.working() {
+            context.request_repaint_after(streaming_interval());
+        }
+    }
+
+    fn tick_chat(
+        &mut self,
+        context: &PluginContext<'_>,
+        host_session: &mut Option<&mut dyn SessionAccess>,
+    ) {
+        self.agent.now_ms = wassh_core::time::now_ms();
+        self.agent.set_remote(context.remote.clone());
+        if matches!(self.terminal, ChatConnection::Unopened)
+            && (self.agent.pending()
+                || self.agent.subagents_running() > 0
+                || self.map_rebuild)
+            && let Some(host) = host_session.as_ref()
+        {
+            self.terminal = match host.open_chat_terminal() {
+                Ok(Some(terminal)) => ChatConnection::Private(std::rc::Rc::new(
+                    std::cell::RefCell::new(terminal),
+                )),
+                Ok(None) => ChatConnection::Shared,
+                Err(error) => {
+                    self.report_error(error);
+                    ChatConnection::Unavailable
+                }
+            };
+        }
+        let terminal = self.terminal.clone();
+        let mut private = match &terminal {
+            ChatConnection::Private(terminal) => Some(terminal.borrow_mut()),
+            _ => None,
+        };
+        let status = match private.as_mut() {
+            Some(terminal) => match terminal.poll_terminal() {
+                Ok(status) => status,
+                Err(error) => {
+                    self.report_error(error);
+                    self.terminal = ChatConnection::Unavailable;
+                    SessionStatus::Disconnected
+                }
+            },
+            None if matches!(terminal, ChatConnection::Unavailable) => SessionStatus::Disconnected,
+            None => context.status,
+        };
+        if status == SessionStatus::Connecting && private.is_some() {
+            return;
+        }
+        let mut session: Option<&mut dyn SessionAccess> = match private.as_deref_mut() {
+            Some(terminal) if status == SessionStatus::Connected => Some(&mut **terminal),
+            None if !matches!(self.terminal, ChatConnection::Unavailable) => {
+                host_session.as_deref_mut().map(|session| &mut *session as &mut dyn SessionAccess)
+            }
+            _ => None,
+        };
 
         // A tool waiting on this tab's shell cannot be answered once the transport that
         // carried it is gone, so it is answered here rather than left running for ever.
-        if context.status != SessionStatus::Connected {
+        if status != SessionStatus::Connected {
             self.agent.session_lost();
+            if self.agent.map_scan.take().is_some() {
+                self.map_pass_after_scan = false;
+                self.map_deep_wanted = false;
+                self.agent.clear_deep_map_wanted();
+                self.agent.turns.push(Turn::Notice(
+                    "Map scan stopped because the terminal disconnected.".to_owned(),
+                ));
+            }
             // The scratch directory went down with the connection, so the next one starts
             // from an empty directory instead of inheriting whatever is left on the host.
             self.agent.forget_scratch();
@@ -6098,13 +6322,6 @@ script normally stops after {} seconds of JavaScript.",
             &context.environment,
         );
         self.drive_subagents(context.settings, &context.host_label, &context.environment);
-        // A chat set aside keeps its sub-agents working, so they finish while it is filed.
-        self.poll_filed_subagents(
-            &mut session,
-            context.settings,
-            &context.host_label,
-            &context.environment,
-        );
         // The environment map belongs to the host, so the pane scans it outside a turn.
         if self.agent.poll_map_scan(&mut session) && self.agent.map.is_empty() {
             let root = self.agent.map.root.clone();
@@ -6118,21 +6335,26 @@ script normally stops after {} seconds of JavaScript.",
         if std::mem::take(&mut self.map_rebuild) {
             // The host picks the project root above the session.
             if let Err(error) = self.agent.start_map_scan("", &mut session) {
+                self.map_pass_after_scan = false;
+                self.map_deep_wanted = false;
+                self.agent.clear_deep_map_wanted();
                 self.report_error(error);
             }
         }
-        self.poll_map_deep(
-            context.settings,
-            &context.host_label,
-            &context.environment,
-        );
+        self.poll_map_deep(context.settings, &context.host_label, &context.environment);
         // A message typed during the last run joins the conversation before the next
         // request is built, so the model sees it.
         self.agent.flush_injected();
         if self.agent.take_needs_reply() {
-            let request = self.request(context.settings, &context.host_label, &context.environment);
-            if let Some(request) = request {
-                self.agent.start(request);
+            match self.ready() {
+                Ok(()) => {
+                    if let Some(request) =
+                        self.request(context.settings, &context.host_label, &context.environment)
+                    {
+                        self.agent.start(request);
+                    }
+                }
+                Err(error) => self.report_error(error),
             }
         }
         // A queued follow-up goes out as soon as the run in front of it ends; the rest of
@@ -6140,9 +6362,9 @@ script normally stops after {} seconds of JavaScript.",
         if !self.agent.blocked()
             && !self.queued.is_empty()
         {
-            let queued = self.queued.remove(0);
             match self.ready() {
                 Ok(()) => {
+                    let queued = self.queued.remove(0);
                     self.send_message(
                         &queued.message,
                         queued.meta,
@@ -6153,8 +6375,9 @@ script normally stops after {} seconds of JavaScript.",
                     );
                 }
                 Err(error) => {
-                    self.report_error(error);
-                    self.queued.insert(0, queued);
+                    if self.error.as_deref() != Some(error) {
+                        self.report_error(error);
+                    }
                 }
             }
         }
@@ -6165,7 +6388,8 @@ script normally stops after {} seconds of JavaScript.",
         } else if std::mem::take(&mut self.scratch_used) {
             self.agent.forget_scratch();
         }
-
+    }
+    fn update_caption(&mut self, status: SessionStatus) {
         // The caption only changes when the run state or the session does, so its text is
         // built then rather than every frame. The chat's own title sits in the body beside
         // the back button, so an idle pane says nothing here.
@@ -6174,7 +6398,7 @@ script normally stops after {} seconds of JavaScript.",
         let caption_for = (
             self.agent.busy(),
             self.summary.is_some(),
-            context.status,
+            status,
             running,
             waiting,
         );
@@ -6190,41 +6414,28 @@ script normally stops after {} seconds of JavaScript.",
                 )
             } else if caption_for.0 || caption_for.1 {
                 ("Thinking…".to_owned(), HeaderHealth::Warn)
-            } else if context.status == SessionStatus::Connected {
+            } else if status == SessionStatus::Connected {
                 (String::new(), HeaderHealth::Ok)
             } else {
                 ("Session not connected".to_owned(), HeaderHealth::Warn)
             };
         }
 
-        context.session = session;
-
-        // A run in flight, a summary or an attachment being read all finish outside a frame,
-        // so the pane asks for the next one whether or not its tab is drawn. Asking for it at
-        // a walking pace rather than at once keeps a streaming reply from pinning the window
-        // to its highest frame rate, which is what made a long chat stutter.
-        if self.working() {
-            context.request_repaint_after(streaming_interval());
-        }
     }
 
     /// Whether the pane has work that has to keep moving while its tab is not drawn.
     fn working(&self) -> bool {
         // A card waiting for the user is not work: the answer wakes the pane, and asking
         // for frames until then would spin the window for as long as the card is up.
-        let answering = self.agent.needs_user()
-            || matches!(self.agent.host_card(), Some((HostCard::Password, _)));
-        (!answering && self.agent.pending())
-            || self.agent.subagents_running() > 0
+        agent_needs_poll(&self.agent, &self.queued)
             || self.summary.is_some()
             || self.title_job.is_some()
             || self.picking.is_some()
             || self.fetch.is_some()
             || self.map_deep.is_some()
-            || self.agent.map_scan.is_some()
             || self.map_rebuild
             || self.map_deep_wanted
-            || !self.queued.is_empty()
+            || self.chats.iter().any(|chat| chat.needs_poll() || chat.title_job.is_some())
     }
 
     /// What this chat's requests have cost, as totals, a breakdown and one line per call.
@@ -6240,7 +6451,7 @@ script normally stops after {} seconds of JavaScript.",
     ) {
         // A chat the list lent its numbers to is read back from what was stored with it.
         let (usage, subagents) = match chat.and_then(|index| self.chats.get(index)) {
-            Some(chat) => (&chat.usage, chat.subagents.as_slice()),
+            Some(chat) => (&chat.agent.usage, chat.agent.subagents.as_slice()),
             None => (&self.agent.usage, self.agent.subagents.as_slice()),
         };
         let calls = usage_calls(usage, subagents);
@@ -6518,6 +6729,7 @@ tools.",
             return false;
         }
         if streaming
+            && self.conversation_saved.is_some()
             && self.agent.now_ms.saturating_sub(self.conversation_saved_at) < SAVE_INTERVAL_MS
         {
             return false;
@@ -6531,6 +6743,10 @@ tools.",
     fn streaming(&self) -> bool {
         matches!(self.agent.phase, Some(Phase::Streaming { .. }))
             || self.agent.subagents_running() > 0
+            || self.chats.iter().any(|chat| {
+                matches!(chat.agent.phase, Some(Phase::Streaming { .. }))
+                    || chat.agent.subagents_running() > 0
+            })
     }
 
     /// Put the conversation and the chats filed under it into the pane's data.
@@ -6548,16 +6764,16 @@ tools.",
                         json!({
                             "title": chat.title,
                             "created": chat.created,
-                            "cwd": chat.cwd,
+                            "cwd": chat.agent.cwd,
                             "model": chat.model,
                             "provider": chat.provider,
-                            "turns": turns_to_json(&chat.turns),
-                            "history": history_to_json(&chat.history),
-                            "subagents": subagents_to_json(&chat.subagents),
-                            "compacted": chat.compacted,
-                            "loaded": chat.loaded.to_json(),
-                            "planMode": chat.plan,
-                            "usage": chat.usage.to_json()
+                            "turns": turns_to_json(&chat.agent.turns),
+                            "history": history_to_json(&chat.agent.history),
+                            "subagents": subagents_to_json(&chat.agent.subagents),
+                            "compacted": chat.agent.compacted,
+                            "loaded": chat.agent.loaded.to_json(),
+                            "planMode": chat.agent.plan,
+                            "usage": chat.agent.usage.to_json()
                         })
                     })
                     .collect(),
@@ -6590,10 +6806,23 @@ tools.",
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for chat in &self.chats {
+            chat.created.hash(&mut hasher);
             chat.title.hash(&mut hasher);
-            chat.turns.len().hash(&mut hasher);
-            chat.history.len().hash(&mut hasher);
-            chat.compacted.len().hash(&mut hasher);
+            chat.model.hash(&mut hasher);
+            chat.provider.hash(&mut hasher);
+            chat.agent.cwd.hash(&mut hasher);
+            chat.agent.plan.hash(&mut hasher);
+            chat.agent.turns.len().hash(&mut hasher);
+            chat.agent.turns.last().map(turn_stamp).hash(&mut hasher);
+            chat.agent.history.len().hash(&mut hasher);
+            chat.agent.compacted.len().hash(&mut hasher);
+            chat.agent.usage.calls.len().hash(&mut hasher);
+            chat.agent.subagents.len().hash(&mut hasher);
+            for sub in &chat.agent.subagents {
+                sub.agent.turns.len().hash(&mut hasher);
+                sub.agent.turns.last().map(turn_stamp).hash(&mut hasher);
+                sub.agent.usage.calls.len().hash(&mut hasher);
+            }
         }
         hasher.finish()
     }
@@ -6623,12 +6852,7 @@ tools.",
                 turn_stamp(last).hash(&mut hasher);
             }
         }
-        self.chats.len().hash(&mut hasher);
-        for chat in &self.chats {
-            chat.title.hash(&mut hasher);
-            chat.turns.len().hash(&mut hasher);
-            chat.history.len().hash(&mut hasher);
-        }
+        self.chats_stamp().hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -6719,6 +6943,7 @@ impl Plugin for AiAgent {
     /// on its own thread, and this is where its tools, sub-agents and queue are moved on.
     fn poll(&mut self, context: &mut PluginContext<'_>) {
         self.tick(context);
+        self.save_state(context);
     }
 
     /// Whether a chat is in flight, so the host keeps polling this pane every frame.
@@ -6731,8 +6956,6 @@ impl Plugin for AiAgent {
         self.note_window_focus(ui.ctx().input(|input| input.focused));
         let palette = &context.palette;
         let muted = to_color32(palette.text_muted);
-        // Taken out so the borrow of one field does not block the rest.
-        let mut session = context.session.take();
         let busy = self.agent.busy();
 
         // A chat leads with a way back to the list and the chat's own title; the list leads
@@ -6818,7 +7041,6 @@ impl Plugin for AiAgent {
                         && Button::new(NEW_CHAT_LABEL)
                             .compact()
                             .ghost()
-                            .enabled(!busy)
                             .show(ui, palette)
                             .clicked();
                     if matches!(self.view, ChatView::Chat) {
@@ -6879,6 +7101,20 @@ impl Plugin for AiAgent {
                 }
             }
         }
+
+        let terminal = self.terminal.clone();
+        let mut private = match &terminal {
+            ChatConnection::Private(terminal) => Some(terminal.borrow_mut()),
+            _ => None,
+        };
+        let mut host_session = context.session.take();
+        let mut session: Option<&mut dyn SessionAccess> = match private.as_deref_mut() {
+            Some(terminal) => Some(&mut **terminal),
+            None if !matches!(terminal, ChatConnection::Unavailable) => host_session
+                .as_deref_mut()
+                .map(|session| &mut *session as &mut dyn SessionAccess),
+            None => None,
+        };
 
         // The provider, model and keys are configured in Options → AI agent; the pane
         // only picks which of them this conversation uses.
@@ -6983,7 +7219,13 @@ impl Plugin for AiAgent {
                     let previews: Vec<String> = self
                         .queued
                         .iter()
-                        .map(|queued| queue_preview(&queued.text))
+                        .map(|queued| {
+                            if queued.text.is_empty() {
+                                "Image attachment".to_owned()
+                            } else {
+                                queue_preview(&queued.text)
+                            }
+                        })
                         .collect();
                     let mut edit = None;
                     let mut drop = None;
@@ -7052,7 +7294,7 @@ impl Plugin for AiAgent {
                 // Composer: the include tools stack in a column beside the prompt, both
                 // starting at the prompt's top edge.
                 ui.separator();
-                let compacting = self.summary.is_some();
+                let compacting = self.view != ChatView::List && self.summary.is_some();
                 ui.add_enabled_ui(!compacting, |ui| {
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
@@ -7062,7 +7304,8 @@ impl Plugin for AiAgent {
                                     self.picking.is_none()
                                         && self.attachments.len() < MAX_ATTACHMENTS,
                                 )
-                                .show(ui, palette);
+                                .show(ui, palette)
+                                .on_hover_text("Attach files, or paste an image into the prompt.");
                             if attach.clicked() {
                                 self.pick_attachments();
                             }
@@ -7088,14 +7331,14 @@ impl Plugin for AiAgent {
                                     "Ask the agent…",
                                     self.composer_id,
                                 );
-                                if response.has_focus()
-                                    && !compacting
-                                    && let Some(alt) = enter_press(ui)
-                                {
-                                    submit = true;
-                                    // Alt turns the send into a queue, like it does in
-                                    // other chat clients.
-                                    queue = alt;
+                                if response.has_focus() && !compacting {
+                                    self.paste_images(ui);
+                                    if let Some(alt) = enter_press(ui) {
+                                        submit = true;
+                                        // Alt turns the send into a queue, like it does in
+                                        // other chat clients.
+                                        queue = alt;
+                                    }
                                 }
                             },
                         );
@@ -7103,9 +7346,7 @@ impl Plugin for AiAgent {
                 });
 
                 // Provider and model, with the action at the right end of the same row.
-                let can_send = !compacting
-                    && !self.providers.is_empty()
-                    && !self.draft.trim().is_empty();
+                let can_send = !compacting && !self.providers.is_empty() && self.has_prompt();
                 let action_state = self.action_state(can_send);
                 // The stop hint says whether a second press is coming.
                 let stop_hint = match action_state {
@@ -7239,7 +7480,10 @@ impl Plugin for AiAgent {
                 };
                 if action_clicked {
                     match action_state {
-                        ActionState::StopMain => self.agent.stop(),
+                        ActionState::StopMain => {
+                            self.agent.stop_command(&mut session);
+                            self.agent.stop();
+                        }
                         ActionState::StopSubagents => {
                             self.agent.stop_subagents();
                         }
@@ -7273,6 +7517,12 @@ impl Plugin for AiAgent {
             self.usage_page(ui, palette, muted, chat);
         } else if source.is_none() {
             self.chat_list(ui, palette, muted);
+            if self.view != ChatView::List {
+                // The composer and terminal borrow still belong to the chat just left.
+                context.session = host_session;
+                self.save_state(context);
+                return;
+            }
         } else if let Some(source) = source {
             let scroll = egui::ScrollArea::vertical()
                 .id_salt("ai-transcript")
@@ -7406,22 +7656,23 @@ impl Plugin for AiAgent {
             self.compact_now(context.settings, &context.host_label);
         } else if let Some(command) = command {
             self.run_command(command, context.settings, &context.host_label);
-        } else if submit && self.summary.is_none() && !self.draft.trim().is_empty() {
+        } else if submit
+            && (self.view == ChatView::List || self.summary.is_none())
+            && self.has_prompt()
+        {
             // Say why nothing would go out instead of dropping the message silently.
             if let Err(error) = self.ready() {
                 self.report_error(error);
             } else {
-                // A prompt typed on the chat list starts a new chat instead of joining the
-                // one the list holds; a run still going in the background keeps its
-                // conversation.
-                if self.view == ChatView::List && !self.agent.blocked() {
+                // A prompt typed on the chat list always starts a separate chat.
+                if self.view == ChatView::List {
                     self.file_chat();
                     self.reset_chat();
                 }
                 self.view = ChatView::Chat;
                 // The toggle attaches the live terminal screen to this one message.
                 let terminal = self.attach_terminal.then(|| {
-                    session
+                    host_session
                         .as_ref()
                         .map(|access| access.screen_text())
                         .unwrap_or_default()
@@ -7461,13 +7712,14 @@ impl Plugin for AiAgent {
             }
         }
 
-        context.session = session;
+        context.session = host_session;
         self.save_state(context);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     /// No secret settings in these tests: panes read them through the context.
     static EMPTY_SECRETS: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
@@ -9787,6 +10039,12 @@ mod tests {
 
     #[test]
     fn sending_an_edited_prompt_restarts_the_chat_from_it() {
+        const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"new reply\"}}]}\n\n\
+                            data: [DONE]\n\n";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, requests) = provider(CHAT, MODELS);
+        let mut settings = local_provider();
+        settings[PROVIDERS_KEY][0]["baseUrl"] = json!(base_url);
         let mut plugin = two_prompts();
         plugin.agent.history = vec![
             ApiMessage::User {
@@ -9794,14 +10052,22 @@ mod tests {
                 images: Vec::new(),
             },
             ApiMessage::User {
+                content: "verification note".to_owned(),
+                images: Vec::new(),
+            },
+            ApiMessage::User {
                 content: "second prompt".to_owned(),
                 images: Vec::new(),
+            },
+            ApiMessage::Assistant {
+                content: "another reply".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
             },
         ];
         let (summary_sender, summary_events) = std::sync::mpsc::channel();
         plugin.summary = Some((SummaryMode::Compact, 1, summary_events));
         plugin.compact_auto = true;
-        let mut settings = serde_json::Map::new();
         let ctx = egui::Context::default();
         frame(&mut plugin, &mut settings, &ctx, Vec::new());
         let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
@@ -9815,7 +10081,7 @@ mod tests {
         // Enter, in the focused field, sends it and drops what followed.
         frame(&mut plugin, &mut settings, &ctx, key(egui::Key::Enter));
         assert!(plugin.editing.is_none(), "the editor closed");
-        assert_eq!(plugin.agent.turns.len(), 3, "{:?}", plugin.agent.turns);
+        assert_eq!(plugin.agent.turns.len(), 4, "{:?}", plugin.agent.turns);
         assert!(matches!(
             &plugin.agent.turns[1],
             Turn::Assistant { text, .. } if text == "a reply"
@@ -9824,16 +10090,26 @@ mod tests {
             &plugin.agent.turns[2],
             Turn::User { text, .. } if text == "rewritten prompt"
         ));
-        let prompts: Vec<_> = plugin
-            .agent
-            .history
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the edited prompt was never sent");
+        let (_, body) = request.split_once("\r\n\r\n").expect("an HTTP body");
+        let body: Value = serde_json::from_str(body).expect("a JSON request");
+        let messages = body["messages"].as_array().expect("provider messages");
+        let prompts: Vec<_> = messages
             .iter()
-            .filter_map(|message| match message {
-                ApiMessage::User { content, .. } => Some(content.as_str()),
-                _ => None,
-            })
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
             .collect();
-        assert_eq!(prompts, ["first prompt", "rewritten prompt"]);
+        assert_eq!(
+            prompts,
+            ["first prompt", "verification note", "rewritten prompt"]
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message["content"] == "another reply")
+        );
         assert!(
             summary_sender.send(Ok("summary of the old prompt".to_owned())).is_err(),
             "a stale compaction result has no receiver"
@@ -10218,6 +10494,76 @@ mod tests {
             "{message}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_image_pasted_into_the_prompt_is_sent_without_requiring_text() {
+        const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"I see it\"}}]}\n\n\
+                            data: [DONE]\n\n";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, requests) = provider(CHAT, MODELS);
+        let mut settings = serde_json::Map::from_iter([(
+            PROVIDERS_KEY.to_owned(),
+            json!([{ "id": "local", "name": "Local", "protocol": "openai",
+                     "baseUrl": base_url, "models": ["test-model"] }]),
+        )]);
+        let mut plugin = AiAgent::default();
+        let ctx = egui::Context::default();
+        let color = egui::Color32::from_rgba_unmultiplied(80, 120, 160, 128);
+        let paste = egui::Event::PasteImage(std::sync::Arc::new(egui::ColorImage::new(
+            [1, 1],
+            vec![color],
+        )));
+
+        frame(&mut plugin, &mut settings, &ctx, vec![paste.clone()]);
+        assert!(plugin.attachments.is_empty(), "the prompt is not focused");
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            click(row_of(&rows, "Ask the agent…")),
+        );
+        frame(&mut plugin, &mut settings, &ctx, vec![paste]);
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter()
+                .any(|(_, _, text)| text.contains(CLIPBOARD_IMAGE_NAME))
+        );
+        assert!(plugin.draft.is_empty());
+        frame(&mut plugin, &mut settings, &ctx, click(row_of(&rows, "Send")));
+        assert!(
+            plugin.attachments.is_empty(),
+            "the image should have been sent: {:?}",
+            plugin.error
+        );
+
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the image was never sent to the provider");
+        let (_, body) = request.split_once("\r\n\r\n").expect("an HTTP body");
+        let body: Value = serde_json::from_str(body).expect("a JSON request");
+        let parts = body["messages"]
+            .as_array()
+            .expect("provider messages")
+            .iter()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_array())
+            .expect("multimodal user message");
+        let encoded = parts
+            .iter()
+            .find_map(|part| part["image_url"]["url"].as_str())
+            .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+            .expect("a PNG image part");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64 PNG data");
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .expect("valid PNG")
+            .into_rgba8();
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.get_pixel(0, 0).0, color.to_srgba_unmultiplied());
     }
 
     #[test]
@@ -11553,21 +11899,10 @@ mod tests {
         plugin.chats.push(StoredChat {
             title: "Filed digest".to_owned(),
             created: 10,
-            title_prompt: None,
-            title_job: None,
-            turns: vec![Turn::User {
-                text: "older question".to_owned(),
-                meta: UserMeta::default(),
-            }],
-            history: Vec::new(),
-            subagents: Vec::new(),
-            cwd: "/srv".to_owned(),
+            agent: filed_test_agent(),
             model: "test-model".to_owned(),
             provider: "local".to_owned(),
-            compacted: Vec::new(),
-            loaded: Loaded::default(),
-            plan: false,
-            usage: Default::default(),
+            ..StoredChat::default()
         });
         let mut settings = serde_json::Map::new();
         let ctx = egui::Context::default();
@@ -11809,21 +12144,10 @@ mod tests {
         plugin.chats.push(StoredChat {
             title: "Filed digest".to_owned(),
             created: 10,
-            title_prompt: None,
-            title_job: None,
-            turns: vec![Turn::User {
-                text: "older question".to_owned(),
-                meta: UserMeta::default(),
-            }],
-            history: Vec::new(),
-            subagents: Vec::new(),
-            cwd: "/srv".to_owned(),
+            agent: filed_test_agent(),
             model: "test-model".to_owned(),
             provider: "local".to_owned(),
-            compacted: Vec::new(),
-            loaded: Loaded::default(),
-            plan: false,
-            usage: Default::default(),
+            ..StoredChat::default()
         });
         let mut settings = serde_json::Map::new();
         let ctx = egui::Context::default();
@@ -12726,7 +13050,7 @@ mod tests {
         assert_eq!(plugin.chats.len(), 1);
         // Read back from a file without a digest: the prompt names the chat again.
         assert_eq!(plugin.chats[0].title, "old chat");
-        assert_eq!(plugin.chats[0].cwd, "/srv");
+        assert_eq!(plugin.chats[0].agent.cwd, "/srv");
         // The picker is painted.
         let painted = draw(&mut plugin, &mut settings);
         assert!(painted.iter().any(|text| text == "Chats"), "picker missing");
@@ -13308,6 +13632,49 @@ mod tests {
     }
 
     #[test]
+    fn queued_follow_ups_stay_with_their_chat_when_switching() {
+        let (mut plugin, _worker) = busy_pane();
+        let waiting = vec![
+            Queued {
+                text: "check this screenshot".to_owned(),
+                message: "check this screenshot\n\nTerminal context".to_owned(),
+                meta: UserMeta {
+                    attachments: 1,
+                    terminal: true,
+                },
+                images: vec![ImagePart {
+                    media_type: "image/png".to_owned(),
+                    data: b"screenshot".to_vec(),
+                }],
+            },
+            Queued {
+                text: "second follow-up".to_owned(),
+                message: "second follow-up".to_owned(),
+                meta: UserMeta::default(),
+                images: Vec::new(),
+            },
+        ];
+        plugin.queued = waiting.clone();
+
+        plugin.begin_new_chat();
+        assert!(plugin.queued.is_empty(), "a new chat starts without a queue");
+        assert!(plugin.agent.push_user("other chat", UserMeta::default()));
+
+        plugin.open_chat(0);
+        assert_eq!(
+            plugin.queued, waiting,
+            "the original queue is restored in order"
+        );
+        plugin.open_chat(0);
+        assert!(
+            plugin.queued.is_empty(),
+            "the other chat does not inherit the queue"
+        );
+        plugin.open_chat(0);
+        assert_eq!(plugin.queued, waiting, "switching away still keeps the queue");
+    }
+
+    #[test]
     fn a_second_queued_message_waits_behind_the_first() {
         let mut settings = local_provider();
         let (mut plugin, _worker) = busy_pane();
@@ -13490,6 +13857,59 @@ mod tests {
         let (worker, events) = std::sync::mpsc::channel();
         plugin.agent.phase = Some(Phase::Streaming { turn: 1, events });
         (plugin, worker)
+    }
+
+    fn filed_test_agent() -> Agent {
+        let mut agent = Agent::new();
+        agent.cwd = "/srv".to_owned();
+        assert!(agent.push_user("older question", UserMeta::default()));
+        agent
+    }
+
+    #[test]
+    fn two_main_replies_finish_in_their_own_chats() {
+        let (mut plugin, first) = busy_pane();
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        let button = frame(&mut plugin, &mut settings, &ctx, Vec::new())
+            .into_iter()
+            .find(|(_, _, label)| label == NEW_CHAT_LABEL)
+            .expect("a running chat still offers New chat");
+        plugin.agent.session_allow.push("first chat only".to_owned());
+        frame(&mut plugin, &mut settings, &ctx, click(button));
+        assert!(plugin.agent.session_allow.is_empty());
+        assert!(plugin.chats[0].agent.busy());
+
+        let (second_chat, second) = busy_pane();
+        plugin.replace_agent(second_chat.agent);
+        assert!(plugin.agent.busy());
+
+        for (worker, text) in [(first, "first reply"), (second, "second reply")] {
+            worker
+                .send(crate::ai_agent::StreamEvent::Done(
+                    super::super::protocol::Completion {
+                        text: text.to_owned(),
+                        ..Default::default()
+                    },
+                ))
+                .expect("chat still holds its stream receiver");
+        }
+        let mut context = undrawn(&mut settings, SessionStatus::Connected);
+        plugin.poll(&mut context);
+        assert!(!plugin.agent.busy());
+        assert!(
+            matches!(plugin.agent.turns.last(), Some(Turn::Assistant { text, .. }) if text == "second reply")
+        );
+        assert!(!plugin.chats[0].agent.busy());
+        assert_eq!(
+            context.settings[CONVERSATION_KEY]["chats"][0]["turns"][1]["text"],
+            "first reply"
+        );
+        plugin.open_chat(0);
+        assert!(
+            matches!(plugin.agent.turns.last(), Some(Turn::Assistant { text, .. }) if text == "first reply")
+        );
+        assert_eq!(plugin.agent.session_allow, ["first chat only"]);
     }
 
     /// A click in the middle of the pane's back button, which is drawn rather than typed.

@@ -357,6 +357,8 @@ pub struct SessionEntry {
     /// Parameters the session was opened with.
     pub connection: ConnectionParams,
     resolved: Option<ConnectionParams>,
+    term_type: String,
+    known_hosts: Option<Arc<KnownHosts>>,
     /// Saved host this tab came from, if any.
     pub host_id: Option<String>,
     /// Pending host-key decision.
@@ -555,6 +557,8 @@ impl SessionEntry {
             palette: *palette,
             connection: params,
             resolved: None,
+            term_type: String::new(),
+            known_hosts: None,
             host_id,
             host_key_prompt: None,
             auth_prompt: None,
@@ -615,6 +619,7 @@ impl SessionEntry {
     }
 
     fn start_telnet(&mut self, term_type: &str) {
+        self.term_type = term_type.to_owned();
         let params = &self.connection;
         let mut options = wassh_telnet::TelnetOptions::new(params.host.clone(), params.port);
         options.term = term_type.to_owned();
@@ -762,6 +767,7 @@ impl SessionEntry {
     }
 
     fn start_local(&mut self, term_type: &str) {
+        self.term_type = term_type.to_owned();
         // The command prompt and WSL shells exist on Windows only; a configuration
         // carried over from Windows keeps the value but cannot launch it here.
         if !cfg!(windows) && !matches!(self.connection.local, LocalShell::System) {
@@ -789,6 +795,8 @@ impl SessionEntry {
     }
 
     fn start_ssh(&mut self, term_type: &str, secrets: &Secrets, known_hosts: Arc<KnownHosts>) {
+        self.term_type = term_type.to_owned();
+        self.known_hosts = Some(Arc::clone(&known_hosts));
         let mut options = self.options_for(term_type, secrets, known_hosts);
         options.command = self.command_override.clone();
 
@@ -3569,6 +3577,70 @@ impl wassh_plugins::TerminalAccess for SessionEntry {
     fn is_closed(&self) -> bool {
         matches!(self.backend, Backend::Closed)
     }
+
+    fn open_chat_terminal(
+        &self,
+    ) -> Result<Option<Box<dyn wassh_plugins::plugin::ChatTerminal>>, String> {
+        let mut terminal = Self::prepare(
+            self.id.clone(),
+            &self.palette,
+            &SessionStyleDefaults::default(),
+            self.terminal.size(),
+            self.connection.clone(),
+            self.host_id.clone(),
+        );
+        match self.connection.kind {
+            ConnectionType::Local => terminal.start_local(&self.term_type),
+            ConnectionType::Telnet => terminal.start_telnet(&self.term_type),
+            ConnectionType::Ssh => {
+                let known_hosts = self
+                    .known_hosts
+                    .as_ref()
+                    .ok_or("Connect the host tab before opening a chat terminal.")?;
+                let mut options =
+                    self.options_for(&self.term_type, &self.secrets, Arc::clone(known_hosts));
+                options.host_key_policy = wassh_ssh::HostKeyPolicy::Known(Arc::clone(known_hosts));
+                options.tunnels.clear();
+                options.x11 = None;
+                terminal.term_type.clone_from(&self.term_type);
+                terminal.backend = Backend::Ssh(
+                    SshSession::connect(options).map_err(|error| format!("{error:#}"))?,
+                );
+            }
+            ConnectionType::Serial => {
+                return Err("A serial port cannot open a separate chat terminal.".to_owned());
+            }
+        }
+        if let Some(error) = terminal.error.take() {
+            return Err(error);
+        }
+        Ok(Some(Box::new(terminal)))
+    }
+}
+
+impl wassh_plugins::plugin::ChatTerminal for SessionEntry {
+    fn poll_terminal(&mut self) -> Result<SessionStatus, String> {
+        let term_type = self.term_type.clone();
+        let pumped = self.pump(&term_type);
+        if self.auth_prompt.is_some() {
+            self.disconnect();
+            return Err("The chat terminal requires interactive SSH authentication.".to_owned());
+        }
+        if self.host_key_prompt.is_some() {
+            self.disconnect();
+            return Err("The chat terminal could not verify the SSH host key.".to_owned());
+        }
+        if let Some(closed) = pumped.closed {
+            return Err(self
+                .error
+                .clone()
+                .or(closed.reason)
+                .unwrap_or_else(|| "The chat terminal closed.".to_owned()));
+        }
+        self.poll_commands();
+        self.poll_files();
+        Ok(self.status)
+    }
 }
 
 /// Count the open sessions attached to each saved host, in first-seen order.
@@ -3720,6 +3792,43 @@ mod tests {
     const ZIP_PROGRESS_TEST_ARCHIVE_BYTES: u64 = 120;
     const TREE_SCAN_TEST_ITEMS: u64 = 128;
     const ZIP_SCAN_TEST_ITEMS: u64 = 2;
+
+    #[cfg(unix)]
+    #[test]
+    fn local_chat_terminals_keep_command_results_separate() {
+        use wassh_plugins::{CommandAccess, TerminalAccess};
+
+        const TERM: &str = "xterm-256color";
+        const KEY: &str = "ai.test";
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+        let mut tab = SessionEntry::prepare(
+            "local",
+            &Palette::dark(),
+            &SessionStyleDefaults::default(),
+            TerminalSize::new(80, 24),
+            ConnectionParams {
+                kind: ConnectionType::Local,
+                ..ConnectionParams::default()
+            },
+            None,
+        );
+        tab.start_local(TERM);
+        let mut first = tab.open_chat_terminal().unwrap().unwrap();
+        let mut second = tab.open_chat_terminal().unwrap().unwrap();
+        first.exec(KEY, "printf first");
+        second.exec(KEY, "printf second");
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while (first.is_running(KEY) || second.is_running(KEY))
+            && std::time::Instant::now() < deadline
+        {
+            assert_eq!(first.poll_terminal().unwrap(), SessionStatus::Connected);
+            assert_eq!(second.poll_terminal().unwrap(), SessionStatus::Connected);
+            std::thread::yield_now();
+        }
+        assert_eq!(first.output(KEY).expect("first chat command").stdout, "first");
+        assert_eq!(second.output(KEY).expect("second chat command").stdout, "second");
+        assert!(tab.output(KEY).is_none());
+    }
 
     #[test]
     fn a_local_tab_keeps_the_name_its_connection_gave_it() {
