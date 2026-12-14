@@ -19,7 +19,7 @@ use wassh_plugins::settings::{self as plugin_settings, FieldKind, SettingsField}
 use wassh_plugins::PluginId;
 use wassh_ui::widgets::{
     BannerKind, Button, ButtonKind, Tone, badge, banner, card, checkbox, footer, hex_color_input,
-    modal, number_input, password_input, select, select_str, small_button, small_button_enabled,
+    modal, modal_at, number_input, password_input, select, select_str, small_button, small_button_enabled,
     tag_input, text_input,
 };
 
@@ -85,6 +85,8 @@ const TUNNEL_HOST_MIN_WIDTH: f32 = 80.0;
 const FOCUS_RING_GAP: f32 = 2.0;
 /// Width of that outline.
 const FOCUS_RING_WIDTH: f32 = 2.0;
+/// Preferred width of the top-centered command palette.
+const COMMAND_PALETTE_WIDTH: f32 = 460.0;
 
 /// Name a group starts from when the field is left empty.
 const NEW_GROUP_NAME: &str = "New group";
@@ -4024,53 +4026,63 @@ fn palette_dialog(ctx: &Context, palette: &Palette, state: &mut PaletteState) ->
     let mut actions = Vec::new();
     let matches = state.matches();
     let mut chosen: Option<Command> = None;
-    modal(ctx, "command-palette", palette, "Command palette", 460.0, |ui| {
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut state.query)
-                .hint_text("Type a command…")
-                .desired_width(f32::INFINITY),
-        );
-        response.request_focus();
-        ui.add_space(8.0);
-        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-            for (index, (command, label)) in matches.iter().enumerate() {
-                let selected = index == state.selected;
-                let text = egui::RichText::new(*label).size(12.0).color(to_color32(
-                    if selected {
-                        palette.text
-                    } else {
-                        palette.text_muted
-                    },
-                ));
-                let response = ui.add(
-                    egui::Button::new(text)
-                        .fill(if selected {
-                            to_color32(palette.bg_panel_2)
+    let response = modal_at(
+        ctx,
+        "command-palette",
+        palette,
+        "Command palette",
+        COMMAND_PALETTE_WIDTH.min(ctx.content_rect().width()),
+        egui::Align2::CENTER_TOP,
+        |ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text("Type a command…")
+                    .desired_width(f32::INFINITY),
+            );
+            response.request_focus();
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for (index, (command, label)) in matches.iter().enumerate() {
+                    let selected = index == state.selected;
+                    let text = egui::RichText::new(*label).size(12.0).color(to_color32(
+                        if selected {
+                            palette.text
                         } else {
-                            Color32::TRANSPARENT
-                        })
-                        .min_size(Vec2::new(ui.available_width(), 26.0))
-                        .frame(false),
-                );
-                if response.clicked() {
-                    chosen = Some(*command);
+                            palette.text_muted
+                        },
+                    ));
+                    let response = ui.add(
+                        egui::Button::new(text)
+                            .fill(if selected {
+                                to_color32(palette.bg_panel_2)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .min_size(Vec2::new(ui.available_width(), 26.0))
+                            .frame(false),
+                    );
+                    if response.clicked() {
+                        chosen = Some(*command);
+                    }
                 }
+            });
+            ui.add_space(6.0);
+            if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
+                state.selected = (state.selected + 1).min(matches.len().saturating_sub(1));
             }
-        });
-        ui.add_space(6.0);
-        if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
-            state.selected = (state.selected + 1).min(matches.len().saturating_sub(1));
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
-            state.selected = state.selected.saturating_sub(1);
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Enter))
-            && let Some((command, _)) = matches.get(state.selected)
-        {
-            chosen = Some(*command);
-        }
-    });
-    if let Some(command) = chosen {
+            if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
+                state.selected = state.selected.saturating_sub(1);
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Enter))
+                && let Some((command, _)) = matches.get(state.selected)
+            {
+                chosen = Some(*command);
+            }
+        },
+    );
+    if response.dismissed {
+        actions.push(DialogAction::Close);
+    } else if let Some(command) = chosen {
         actions.push(DialogAction::Command(command));
     }
     actions
@@ -5798,6 +5810,52 @@ mod tests {
         let labels: Vec<_> = state.matches().iter().map(|(_, label)| *label).collect();
         assert!(labels.iter().any(|label| label.contains("local terminal")));
         assert!(!labels.iter().any(|label| label.contains("About")));
+    }
+
+    #[test]
+    fn command_palette_stays_at_the_top_and_escape_dismisses_it() {
+        const SCREEN_SIZES: [Vec2; 2] = [Vec2::new(900.0, 700.0), Vec2::new(1200.0, 900.0)];
+        const TOLERANCE: f32 = 1.0;
+        let ctx = Context::default();
+        let mut state = PaletteState::new();
+        let panel_id = Id::unique("wassh-modal").with("command-palette");
+        let frame = |state: &mut PaletteState, size, events| {
+            let mut actions = Vec::new();
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| actions = palette_dialog(ctx, &Palette::dark(), state),
+            );
+            output.drop_without_applying_deltas();
+            let rect = ctx.memory(|memory| memory.area_rect(panel_id)).expect("palette");
+            (rect, actions)
+        };
+        for size in SCREEN_SIZES {
+            for query in ["", "tab"] {
+                state.query = query.to_owned();
+                frame(&mut state, size, Vec::new());
+                let (rect, actions) = frame(&mut state, size, Vec::new());
+                assert!(actions.is_empty());
+                assert!(rect.top().abs() <= TOLERANCE, "{rect:?}");
+                assert!((rect.center().x - size.x / 2.0).abs() <= TOLERANCE, "{rect:?}");
+                assert!(ctx.memory(|memory| memory.focused()).is_some(), "query has focus");
+            }
+        }
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, actions) = frame(&mut state, SCREEN_SIZES[1], vec![key(egui::Key::Escape)]);
+        assert!(matches!(actions.as_slice(), [DialogAction::Close]));
+        let expected = state.matches()[state.selected].0;
+        let (_, actions) = frame(&mut state, SCREEN_SIZES[1], vec![key(egui::Key::Enter)]);
+        assert!(matches!(actions.as_slice(), [DialogAction::Command(command)] if *command == expected));
     }
 
     #[test]

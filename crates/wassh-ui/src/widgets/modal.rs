@@ -93,12 +93,25 @@ pub fn modal(
     width: f32,
     body: impl FnOnce(&mut Ui),
 ) -> ModalResponse {
+    modal_at(ctx, id, palette, title, width, Align2::CENTER_CENTER, body)
+}
+
+/// Draw a modal dialog anchored to the given edge or center of the application.
+pub fn modal_at(
+    ctx: &Context,
+    id: impl Hash + Debug,
+    palette: &Palette,
+    title: &str,
+    width: f32,
+    anchor: Align2,
+    body: impl FnOnce(&mut Ui),
+) -> ModalResponse {
     let mut dismissed = modal_backdrop(ctx, &id);
     let panel_id = Id::unique("wassh-modal").with(&id);
     let close_id = Id::unique("wassh-modal-close").with(&id);
     let response = egui::Area::new(panel_id)
         .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(anchor, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_width(width);
             let frame = egui::Frame::NONE
