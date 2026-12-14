@@ -43,7 +43,6 @@ mod imp {
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
-    use serde::{Deserialize, Serialize};
     use wassh_core::{HostsDocument, Identity};
     use wassh_mount::windows::Mount;
     use wassh_mount::SftpFs;
