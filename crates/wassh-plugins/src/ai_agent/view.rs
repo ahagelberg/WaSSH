@@ -3889,46 +3889,53 @@ summary."
             .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if let Some(live) = &live {
-                    if let Some(field) = renaming
-                        .as_mut()
-                        .filter(|rename| rename.target == RenameTarget::Live)
-                    {
-                        rename_action = rename_row(ui, palette, field);
-                    } else {
-                        let expanded = self.expanded_chats.contains(&live_created);
-                        live_reply = chat_row(ui, palette, live, expanded);
-                    }
-                }
-                for index in chat_order(&self.chats) {
-                    let chat = &self.chats[index];
-                    if let Some(field) = renaming
-                        .as_mut()
-                        .filter(|rename| rename.target == RenameTarget::Filed(chat.created))
-                    {
-                        rename_action = rename_row(ui, palette, field);
-                        continue;
-                    }
-                    let expanded = self.expanded_chats.contains(&chat.created);
-                    let row = chat_row(ui, palette, &chat.summary(), expanded);
-                    if row.open {
-                        open = Some(index);
-                    }
-                    if row.rename {
-                        renaming_started = Some(Rename {
-                            target: RenameTarget::Filed(chat.created),
-                            text: chat.title.clone(),
-                            opening: true,
-                        });
-                    }
-                    if row.toggle {
-                        toggled = Some(chat.created);
-                    }
-                    if let Some(position) = row.subagent {
-                        open_subagent = Some((index, position));
-                    }
-                    if row.stats {
-                        open_stats = Some(index);
+                for entry in chat_order(&self.chats, live_present.then_some(live_created)) {
+                    match entry {
+                        None => {
+                            let Some(live) = &live else {
+                                continue;
+                            };
+                            if let Some(field) = renaming
+                                .as_mut()
+                                .filter(|rename| rename.target == RenameTarget::Live)
+                            {
+                                rename_action = rename_row(ui, palette, field);
+                            } else {
+                                let expanded = self.expanded_chats.contains(&live_created);
+                                live_reply = chat_row(ui, palette, live, expanded);
+                            }
+                        }
+                        Some(index) => {
+                            let chat = &self.chats[index];
+                            if let Some(field) = renaming
+                                .as_mut()
+                                .filter(|rename| rename.target == RenameTarget::Filed(chat.created))
+                            {
+                                rename_action = rename_row(ui, palette, field);
+                                continue;
+                            }
+                            let expanded = self.expanded_chats.contains(&chat.created);
+                            let row = chat_row(ui, palette, &chat.summary(), expanded);
+                            if row.open {
+                                open = Some(index);
+                            }
+                            if row.rename {
+                                renaming_started = Some(Rename {
+                                    target: RenameTarget::Filed(chat.created),
+                                    text: chat.title.clone(),
+                                    opening: true,
+                                });
+                            }
+                            if row.toggle {
+                                toggled = Some(chat.created);
+                            }
+                            if let Some(position) = row.subagent {
+                                open_subagent = Some((index, position));
+                            }
+                            if row.stats {
+                                open_stats = Some(index);
+                            }
+                        }
                     }
                 }
             });
@@ -4463,11 +4470,16 @@ fn is_digest(stored: &str, turns: &[Turn]) -> bool {
         && Some(stored) != prompt_title(turns).as_deref()
 }
 
-/// The chat list's order: creation order, newest first, so reopening a chat does not move
-/// it up.
-fn chat_order(chats: &[StoredChat]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..chats.len()).collect();
-    order.sort_by_key(|&index| (chats[index].created, index));
+/// The chat list's order: creation order, newest first, including the open chat.
+fn chat_order(chats: &[StoredChat], live: Option<u64>) -> Vec<Option<usize>> {
+    let mut order: Vec<Option<usize>> = (0..chats.len()).map(Some).collect();
+    if live.is_some() {
+        order.push(None);
+    }
+    order.sort_by_key(|entry| match entry {
+        Some(index) => (chats[*index].created, *index),
+        None => (live.unwrap_or_default(), usize::MAX),
+    });
     order.reverse();
     order
 }
@@ -12750,14 +12762,35 @@ mod tests {
         // Reopening the oldest and filing it again leaves it where it was created.
         plugin.open_chat(0);
         plugin.begin_new_chat();
-        let titles: Vec<&str> = chat_order(&plugin.chats)
+        let titles: Vec<&str> = chat_order(&plugin.chats, None)
             .iter()
-            .map(|&index| plugin.chats[index].title.as_str())
+            .map(|&index| plugin.chats[index.unwrap()].title.as_str())
             .collect();
         assert_eq!(
             titles,
             ["digest 2", "digest 1", "digest 0"],
             "newest on top, and reopening a chat does not move it"
+        );
+    }
+
+    #[test]
+    fn the_open_chat_keeps_its_creation_place_in_the_list() {
+        let mut plugin = AiAgent::default();
+        for index in 0..3u64 {
+            plugin.agent.turns.push(Turn::User {
+                text: format!("question {index}"),
+                meta: UserMeta::default(),
+            });
+            plugin.generated_title = Some(format!("digest {index}"));
+            plugin.agent.now_ms = index + 1;
+            plugin.begin_new_chat();
+        }
+        plugin.open_chat(0);
+        assert_eq!(plugin.created, 0);
+        assert_eq!(
+            chat_order(&plugin.chats, Some(plugin.created)),
+            [Some(1), Some(0), None],
+            "the open oldest chat stays below the newer filed chats"
         );
     }
 
