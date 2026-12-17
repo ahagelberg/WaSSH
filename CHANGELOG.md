@@ -18,6 +18,11 @@
 - A `spawn_subagent` card in the transcript names the sub-agent it started as a link, so its
   transcript opens from the call that asked for it.
 
+### Fixed
+
+- Host groups can be reordered by dragging their headers again, with a line marking where the
+  group lands.
+
 ## [2.0.23] - 2026-12-07
 
 ### Added

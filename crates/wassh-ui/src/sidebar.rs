@@ -40,6 +40,8 @@ pub const COLOR_DOT: f32 = 9.0;
 pub const COLLAPSE_SIZE: f32 = 16.0;
 /// Pointer travel before a press becomes a drag.
 pub const DRAG_THRESHOLD: f32 = 4.0;
+/// Fraction of a group card's height above which a dragged group drops before it.
+const GROUP_DROP_BEFORE_RATIO: f32 = 0.5;
 /// Height of a drop insertion indicator.
 pub const DROP_INDICATOR: f32 = 2.0;
 /// Width of the colour popover.
@@ -86,6 +88,13 @@ pub enum SidebarAction {
         /// Index within the destination.
         index: usize,
     },
+    /// Move a group to an index among the groups once it has been removed.
+    MoveGroup {
+        /// Group being moved.
+        group: String,
+        /// Destination index.
+        index: usize,
+    },
 }
 
 /// Transient sidebar state that must survive between frames.
@@ -100,11 +109,18 @@ pub struct SidebarState {
     /// Group whose colour popover is open.
 
     drag: Option<HostDrag>,
+    group_drag: Option<GroupDrag>,
 }
 
 #[derive(Clone, Debug)]
 struct HostDrag {
     host: String,
+    active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct GroupDrag {
+    group: String,
     active: bool,
 }
 
@@ -122,6 +138,11 @@ impl SidebarState {
     /// Whether a host drag is in progress.
     pub fn is_dragging(&self) -> bool {
         self.drag.as_ref().is_some_and(|drag| drag.active)
+    }
+
+    /// Whether a group drag is in progress.
+    pub fn is_dragging_group(&self) -> bool {
+        self.group_drag.as_ref().is_some_and(|drag| drag.active)
     }
 
     /// Whether `id` is the highlighted host.
@@ -316,16 +337,36 @@ fn host_list(
 ) -> Option<SidebarAction> {
     let mut action = None;
     let mut drop_target: Option<(Option<String>, usize)> = None;
+    let mut group_rects = Vec::with_capacity(hosts.groups.len());
 
     // Every group is listed, empty or not: a group is where hosts get dragged to, so one
     // that cannot be seen cannot be filled.
     for group in &hosts.groups {
         let members = hosts.hosts_in_group(&group.id);
-        if let Some(found) =
-            group_card(ui, palette, group, &members, open, state, &mut drop_target)
-        {
+        let (found, rect) =
+            group_card(ui, palette, group, &members, open, state, &mut drop_target);
+        group_rects.push(rect);
+        if let Some(found) = found {
             action = Some(found);
         }
+    }
+    let group_gap = group_drag_gap(ui, state, &group_rects);
+    if let Some(drag) = state.group_drag.as_ref().filter(|drag| drag.active)
+        && let Some(from) = hosts.groups.iter().position(|group| group.id == drag.group)
+        && let Some(gap) = group_gap
+        && group_insert_index(from, gap).is_some()
+        && let Some((rect, y)) = match group_rects.get(gap) {
+            Some(rect) => Some((*rect, rect.top() - GROUP_GAP / 2.0)),
+            None => group_rects
+                .last()
+                .map(|rect| (*rect, rect.bottom() + GROUP_GAP / 2.0)),
+        }
+    {
+        ui.painter().hline(
+            rect.x_range(),
+            y,
+            egui::Stroke::new(DROP_INDICATOR, to_color32(palette.accent)),
+        );
     }
 
     let ungrouped = hosts.ungrouped();
@@ -370,19 +411,56 @@ fn host_list(
 
     // Finish a drag once the pointer is released.
     let released = ui.ctx().input(|input| input.pointer.any_released());
-    if released
-        && let Some(drag) = state.drag.take()
-        && drag.active
-        && let Some((group, index)) = drop_target
-    {
-        action = Some(SidebarAction::MoveHost {
-            host: drag.host,
-            group,
-            index,
-        });
+    if released {
+        if let Some(drag) = state.drag.take()
+            && drag.active
+            && let Some((group, index)) = drop_target
+        {
+            action = Some(SidebarAction::MoveHost {
+                host: drag.host,
+                group,
+                index,
+            });
+        }
+        if let Some(drag) = state.group_drag.take()
+            && drag.active
+            && let Some(from) = hosts.groups.iter().position(|group| group.id == drag.group)
+            && let Some(gap) = group_gap
+            && let Some(index) = group_insert_index(from, gap)
+        {
+            action = Some(SidebarAction::MoveGroup {
+                group: drag.group,
+                index,
+            });
+        }
     }
 
     action
+}
+
+/// The gap among the groups under the pointer, where `len` is past the last one.
+fn group_drag_gap(ui: &Ui, state: &SidebarState, cards: &[Rect]) -> Option<usize> {
+    if !state.is_dragging_group() {
+        return None;
+    }
+    let pointer = ui.ctx().input(|input| input.pointer.interact_pos())?;
+    Some(
+        cards
+            .iter()
+            .position(|rect| {
+                let middle = rect.top() + rect.height() * GROUP_DROP_BEFORE_RATIO;
+                pointer.y < middle
+            })
+            .unwrap_or(cards.len()),
+    )
+}
+
+/// Where a group dropped into `gap` ends up once it has been taken out.
+fn group_insert_index(from: usize, gap: usize) -> Option<usize> {
+    if gap == from || gap == from + 1 {
+        return None;
+    }
+    Some(if gap > from { gap - 1 } else { gap })
 }
 
 /// The "New host…" / "New group" pair, pinned under the scrolling list.
@@ -427,8 +505,12 @@ fn group_card(
     open: &[(String, usize)],
     state: &mut SidebarState,
     drop_target: &mut Option<(Option<String>, usize)>,
-) -> Option<SidebarAction> {
+) -> (Option<SidebarAction>, Rect) {
     let mut action = None;
+    let dragging = state
+        .group_drag
+        .as_ref()
+        .is_some_and(|drag| drag.group == group.id && drag.active);
     let card_fill = match group.color {
         Some(accent) => colors::tint(accent, palette.bg_input, colors::TINT_GROUP),
         None => palette.bg_input,
@@ -451,7 +533,7 @@ fn group_card(
         // Header row.
         let (header, response) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), GROUP_HEADER_HEIGHT),
-            Sense::click(),
+            Sense::click_and_drag(),
         );
         let mut left = header.left();
         if let Some(accent) = group.color {
@@ -544,7 +626,22 @@ fn group_card(
             );
         }
 
-        if collapse.clicked() {
+        if response.drag_started() && !renaming {
+            state.group_drag = Some(GroupDrag {
+                group: group.id.clone(),
+                active: false,
+            });
+        }
+        if let Some(drag) = state.group_drag.as_mut()
+            && drag.group == group.id
+            && response.dragged()
+        {
+            drag.active = true;
+        }
+
+        if dragging {
+            // This group is being dragged; the drop line shows where it lands.
+        } else if collapse.clicked() {
             action = Some(SidebarAction::ToggleGroup(group.id.clone()));
         } else if response.double_clicked() {
             state.begin_rename(group);
@@ -595,9 +692,20 @@ fn group_card(
             egui::StrokeKind::Inside,
         );
     }
+    if dragging {
+        ui.painter().rect_stroke(
+            card.response.rect,
+            GROUP_RADIUS,
+            egui::Stroke::new(
+                1.0,
+                to_color32(palette.accent).gamma_multiply(0.5),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     ui.add_space(GROUP_GAP);
-    action
+    (action, card.response.rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,6 +1072,88 @@ mod tests {
             }),
             "dropping on an empty group was ignored"
         );
+    }
+
+    #[test]
+    fn a_group_can_be_dragged_past_the_last_group() {
+        let hosts = HostsDocument {
+            groups: ["First", "Second", "Third"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| HostGroup {
+                    id: format!("g{index}"),
+                    name: name.to_owned(),
+                    color: None,
+                    collapsed: false,
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .normalized();
+        let mut state = SidebarState::new();
+        let ctx = egui::Context::default();
+        let screen = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(SIDEBAR_WIDTH, 700.0),
+            )),
+            ..Default::default()
+        };
+        let places = label_positions(&screen, &hosts, &mut state);
+        let title = |label: &str| {
+            places
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, pos)| *pos)
+                .unwrap_or_else(|| panic!("the {label} group is not painted: {places:?}"))
+        };
+        let from = title("FIRST") + Vec2::new(8.0, 4.0);
+        let to = title("THIRD") + Vec2::new(8.0, 30.0);
+
+        drag_frame(&ctx, &screen, &hosts, &mut state, vec![egui::Event::PointerMoved(from)]);
+        drag_frame(
+            &ctx,
+            &screen,
+            &hosts,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+        );
+        drag_frame(
+            &ctx,
+            &screen,
+            &hosts,
+            &mut state,
+            vec![egui::Event::PointerMoved(from + Vec2::new(0.0, 20.0))],
+        );
+        assert!(state.is_dragging_group(), "the group header did not start a drag");
+        drag_frame(&ctx, &screen, &hosts, &mut state, vec![egui::Event::PointerMoved(to)]);
+        let action = drag_frame(
+            &ctx,
+            &screen,
+            &hosts,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+
+        assert_eq!(
+            action,
+            Some(SidebarAction::MoveGroup {
+                group: "g0".to_owned(),
+                index: 2,
+            }),
+            "dropping past the last group did not move the first group there"
+        );
+        assert!(state.group_drag.is_none(), "the group drag outlived the release");
     }
 
     fn hosts_doc() -> HostsDocument {

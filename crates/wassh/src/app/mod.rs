@@ -2929,7 +2929,25 @@ impl Shell {
             wassh_ui::SidebarAction::MoveHost { host, group, index } => {
                 self.move_host(&host, group.as_deref(), index);
             }
+            wassh_ui::SidebarAction::MoveGroup { group, index } => {
+                self.move_group(&group, index);
+            }
         }
+    }
+
+    fn move_group(&mut self, group_id: &str, index: usize) {
+        let Some(from) = self.hosts.groups.iter().position(|group| group.id == group_id) else {
+            return;
+        };
+        let group = self.hosts.groups.remove(from);
+        let target = index.min(self.hosts.groups.len());
+        if target == from {
+            self.hosts.groups.insert(from, group);
+            return;
+        }
+        self.hosts.groups.insert(target, group);
+        self.hosts = std::mem::take(&mut self.hosts).normalized();
+        self.persist_hosts();
     }
 
     fn move_host(&mut self, host_id: &str, group: Option<&str>, index: usize) {
@@ -6090,6 +6108,32 @@ mod tests {
             .map(|host| host.name.as_str())
             .collect();
         assert_eq!(stored_names, ["Beta", "Alpha", "Gamma"]);
+    }
+
+    #[test]
+    fn moving_a_group_reorders_groups_and_saves_the_order() {
+        let mut shell = Shell::new_with(Some(scratch_config()), false);
+        for (id, name) in [("g1", "Ops"), ("g2", "Dev"), ("g3", "Lab")] {
+            shell.hosts.groups.push(wassh_core::HostGroup {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                color: None,
+                collapsed: false,
+            });
+        }
+        shell.persist_hosts();
+
+        shell.handle_sidebar_action(wassh_ui::SidebarAction::MoveGroup {
+            group: "g1".to_owned(),
+            index: 2,
+        });
+
+        let names: Vec<_> = shell.hosts.groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(names, ["Dev", "Lab", "Ops"]);
+        let stored = shell.config.as_ref().expect("config").hosts.get();
+        let stored_names: Vec<_> =
+            stored.groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(stored_names, ["Dev", "Lab", "Ops"]);
     }
 
     #[test]
