@@ -122,9 +122,11 @@ pub const SESSION_CLOSED: &str =
      tab is connected.";
 /// System prompt used when summarising a chat for a new one.
 pub const SUMMARY_SYSTEM_PROMPT: &str = "Summarise the conversation above for a fresh agent session that must \
-continue the work. Reply with terse bullet points, at most 150 words, covering: Goal (what the user wants), \
-State (what has been done and what was learned, including hosts, paths and commands that matter), Next (the \
-immediate next step). No preamble, no closing sentence.";
+continue the work. Reply with terse bullet points, at most 300 words, under these headings: Goal (what the \
+user wants and any constraints), Findings (what was learned, including hosts, paths, symbols, commands and \
+outputs that matter), Changes (what was edited, created or deleted, and why), Checks (builds, tests, linters \
+and their results), Decisions (choices already made and approaches rejected), Next (the immediate next step). \
+No preamble, no closing sentence.";
 
 /// What went out with the user's message, shown as tags on its bubble.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -985,16 +987,6 @@ impl UsageTotals {
 pub const CHARS_PER_TOKEN: usize = 4;
 /// Requests a usage log keeps; the oldest is dropped past this.
 pub const USAGE_CALLS_KEPT: usize = 1_000;
-/// Assistant turns whose tool results the history keeps in full.
-const KEPT_TOOL_TURNS: usize = 2;
-/// A result shorter than this is left whole: its placeholder would be as long as the result.
-const CLEARED_MIN_CHARS: usize = 400;
-/// Share of the model's context window (%) past which results the chat has worked through are
-/// cleared from the provider history.
-///
-/// Clearing rewrites messages the provider has already cached, so it waits until the saving is
-/// worth more than the cache it costs.
-pub const TRANSCRIPT_CLEAR_SHARE: usize = 25;
 /// Compaction summaries the prompt keeps; the oldest whole section goes when a newer arrives.
 pub const COMPACTED_SECTIONS_KEPT: usize = 4;
 /// Rounds a sub-agent may take before it is stopped and reports what it has.
@@ -1015,6 +1007,15 @@ const VERIFICATION_NOTICE: &str = "Nothing checked what you just changed: files 
 
 /// Most tools one search loads: the schemas they cost are the trade for finding them.
 const SEARCH_RESULTS: usize = 6;
+
+/// The range of provider history a compaction folds into its summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactSpan {
+    /// First history message folded away.
+    pub start: usize,
+    /// First message kept after the folded range.
+    pub end: usize,
+}
 
 /// One conversation's state.
 #[derive(Default)]
@@ -5509,7 +5510,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
     /// the user stopped the run, the session died, the model asked and nothing ran — makes
     /// the whole conversation a 400 until it is gone. The assistant's text stays, so
     /// nothing the model already said is lost; a turn with nothing left in it goes.
-    pub fn repair_history(&mut self, window_tokens: usize) {
+    pub fn repair_history(&mut self) {
         let answered: std::collections::HashSet<String> = self
             .history
             .iter()
@@ -5529,71 +5530,6 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             }
             _ => true,
         });
-        self.trim_used_results(window_tokens);
-    }
-
-    /// Clear the results the conversation has already worked through.
-    ///
-    /// A result is needed while the model is acting on it; an answer two turns old is prompt
-    /// weight. The result is replaced by a line naming the call and what it answered, so the
-    /// model still knows a call happened and what it was, and the transcript keeps every
-    /// character for the reader. Only turns already behind the newest [`KEPT_TOOL_TURNS`] are
-    /// cleared, and only once the history has grown past [`TRANSCRIPT_CLEAR_SHARE`] of the
-    /// model's window, where the saving beats the cache the rewrite costs.
-    fn trim_used_results(&mut self, window_tokens: usize) {
-        let budget = window_tokens * CHARS_PER_TOKEN * TRANSCRIPT_CLEAR_SHARE;
-        if self.history.iter().map(message_chars).sum::<usize>() * 100 <= budget {
-            return;
-        }
-        let mut assistant_seen = 0;
-        let mut keep_from = self.history.len();
-        for (index, message) in self.history.iter().enumerate().rev() {
-            if matches!(message, ApiMessage::Assistant { .. }) {
-                assistant_seen += 1;
-                if assistant_seen > KEPT_TOOL_TURNS {
-                    keep_from = index;
-                    break;
-                }
-            }
-        }
-        if keep_from == 0 {
-            return;
-        }
-        // A call's name lives on the assistant turn that asked for it.
-        let names: std::collections::HashMap<String, String> = self
-            .history
-            .iter()
-            .flat_map(|message| match message {
-                ApiMessage::Assistant { tool_calls, .. } => tool_calls
-                    .iter()
-                    .map(|call| (call.id.clone(), call.name.clone()))
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect();
-        let mut cut = false;
-        for message in &mut self.history[..keep_from] {
-            let ApiMessage::Tool {
-                tool_call_id,
-                content,
-            } = message
-            else {
-                continue;
-            };
-            let chars = content.chars().count();
-            if chars <= CLEARED_MIN_CHARS {
-                continue;
-            }
-            let name = names.get(tool_call_id).map_or("The tool", String::as_str);
-            *content = format!(
-                "[{name} answered {chars} characters here; the result is kept in the transcript]"
-            );
-            cut = true;
-        }
-        if cut {
-            // The size cache described messages that no longer say what they said.
-            self.history_count = None;
-        }
     }
 
     /// The transcript as plain text, for summarising.
@@ -5761,17 +5697,27 @@ task needs to load it, or call it from inside run_script with `await tools.{name
         });
     }
 
-    /// Where the conversation splits when it is compacted: the message the tail starts at.
+    /// Where the conversation splits when it is compacted.
     ///
     /// The tail begins with a prompt the transcript shows, so no tool result is left
     /// without the call it answers, no note takes the place of the last exchange, and the
-    /// last `keep` messages are never folded.
-    pub fn compact_split(&self, keep: usize) -> Option<usize> {
+    /// last `keep` messages are never folded. A single long prompt has no later prompt to
+    /// split at, so its completed tool rounds are folded after the first prompt instead.
+    pub fn compact_split(&self, keep: usize) -> Option<CompactSpan> {
         let last = self.history.len().checked_sub(keep)?;
-        (1..=last).rev().find(|index| match &self.history[*index] {
+        if let Some(end) = (1..=last).rev().find(|&index| match &self.history[index] {
             ApiMessage::User { content, .. } => self.is_drawn_prompt(content),
             _ => false,
-        })
+        }) {
+            return Some(CompactSpan { start: 0, end });
+        }
+        if !matches!(self.history.first(), Some(ApiMessage::User { .. })) || last <= 1 {
+            return None;
+        }
+        (2..=last)
+            .rev()
+            .find(|&end| !matches!(self.history[end], ApiMessage::Tool { .. }))
+            .map(|end| CompactSpan { start: 1, end })
     }
 
     /// Whether a user message is a prompt the transcript shows, rather than a note, a
@@ -5783,9 +5729,12 @@ task needs to load it, or call it from inside run_script with `await tools.{name
     }
 
     /// The part of the conversation folding takes out, as text for the summariser.
-    pub fn folded_text(&self, cut: usize) -> String {
+    pub fn folded_text(&self, span: CompactSpan) -> String {
         let mut out = String::new();
-        for message in &self.history[..cut] {
+        for message in self.history[..span.start]
+            .iter()
+            .chain(&self.history[span.start..span.end])
+        {
             match message {
                 ApiMessage::User { content, .. } => out.push_str(&format!("User: {content}\n")),
                 ApiMessage::Assistant {
@@ -5809,36 +5758,51 @@ task needs to load it, or call it from inside run_script with `await tools.{name
         out
     }
 
-    /// Fold the conversation up to `cut` into `summary`, returning the turns dropped.
+    /// Fold `span` into `summary`, returning the transcript turns dropped.
     ///
-    /// The transcript loses the turns folded with it, so the two stay one user turn per
-    /// prompt; the summary itself travels in the system prompt.
-    pub fn fold(&mut self, cut: usize, summary: &str) -> usize {
-        // The transcript keeps the turns from the prompt the tail starts at. The provider
-        // history also carries notes, reports and pictures as user messages, which the
-        // pane never drew as a prompt, so only the folded messages the transcript shows
-        // are counted here: counting all of them drops the exchange the tail keeps.
-        let folded_prompts = self.history[..cut]
-            .iter()
-            .filter(|message| match message {
-                ApiMessage::User { content, .. } => self.is_drawn_prompt(content),
-                _ => false,
-            })
-            .count();
-        let turns = self
-            .turns
-            .iter()
-            .enumerate()
-            .filter(|(_, turn)| matches!(turn, Turn::User { .. }))
-            .nth(folded_prompts)
-            .map_or(self.turns.len(), |(index, _)| index);
-        self.history.drain(..cut);
-        self.turns.drain(..turns);
+    /// A prefix fold also trims the transcript so it still starts at the prompt the tail
+    /// keeps. A middle fold keeps the transcript whole: original prompt and recent tool
+    /// rounds remain, and older tool rounds are only removed from provider history.
+    pub fn fold(&mut self, span: CompactSpan, summary: &str) -> usize {
+        let turns = if span.start == 0 {
+            // The transcript keeps the turns from the prompt the tail starts at. The provider
+            // history also carries notes, reports and pictures as user messages, which the
+            // pane never drew as a prompt, so only the folded messages the transcript shows
+            // are counted here: counting all of them drops the exchange the tail keeps.
+            let folded_prompts = self.history[..span.end]
+                .iter()
+                .filter(|message| match message {
+                    ApiMessage::User { content, .. } => self.is_drawn_prompt(content),
+                    _ => false,
+                })
+                .count();
+            let turns = self
+                .turns
+                .iter()
+                .enumerate()
+                .filter(|(_, turn)| matches!(turn, Turn::User { .. }))
+                .nth(folded_prompts)
+                .map_or(self.turns.len(), |(index, _)| index);
+            self.turns.drain(..turns);
+            turns
+        } else {
+            0
+        };
+        self.history.drain(span.start..span.end);
         self.compacted.push(summary.to_owned());
         if self.compacted.len() > COMPACTED_SECTIONS_KEPT {
             self.compacted.remove(0);
         }
         turns
+    }
+
+    /// Share of the last request's input the provider served from its prompt cache.
+    pub fn last_cache_hit_share(&self) -> Option<u32> {
+        let call = self.usage.calls.last()?;
+        if call.estimated || call.input == 0 {
+            return None;
+        }
+        Some(((call.cached as u64 * 100) / call.input as u64) as u32)
     }
 }
 
@@ -6560,10 +6524,6 @@ mod tests {
 
     /// Polls a running script may take before the test calls it stuck.
     const SCRIPT_POLL_STEPS: usize = 10_000;
-    /// A model window large enough that no worked-through result is ever cleared.
-    const WIDE_WINDOW: usize = 1_000_000;
-    /// A window small enough that a worked-through result is cleared.
-    const SMALL_WINDOW: usize = 1_000;
 
     #[test]
     fn a_command_points_its_temporary_files_at_the_scratch_directory() {
@@ -6782,7 +6742,7 @@ mod tests {
             },
         ];
         assert!(agent.can_resume(), "the model owes an answer to this run");
-        agent.repair_history(WIDE_WINDOW);
+        agent.repair_history();
         // The answered call and its result stay; the one that never came back goes.
         assert_eq!(agent.history.len(), 3, "{:?}", agent.history);
         match &agent.history[1] {
@@ -6799,7 +6759,7 @@ mod tests {
             reasoning_content: None,
             tool_calls: vec![call("c")],
         });
-        agent.repair_history(WIDE_WINDOW);
+        agent.repair_history();
         assert_eq!(agent.history.len(), 3, "{:?}", agent.history);
 
         // Text the model already wrote survives.
@@ -6808,7 +6768,7 @@ mod tests {
             reasoning_content: None,
             tool_calls: vec![call("d")],
         });
-        agent.repair_history(WIDE_WINDOW);
+        agent.repair_history();
         assert_eq!(agent.history.len(), 4, "{:?}", agent.history);
         assert!(matches!(
             agent.history.last(),
@@ -7847,10 +7807,10 @@ mod tests {
     }
 
     #[test]
-    fn a_used_tool_result_is_cut_down_but_stays_in_the_transcript() {
+    fn a_long_tool_history_keeps_every_result_whole_for_the_cache_and_the_model() {
         let mut agent = Agent::new();
         let big = "x".repeat(10_000);
-        for step in 0..4 {
+        for step in 0..8 {
             agent.history.push(ApiMessage::User {
                 content: format!("ask {step}"),
                 images: Vec::new(),
@@ -7869,24 +7829,21 @@ mod tests {
                 content: big.clone(),
             });
         }
-        // The transcript is what the reader looks at, and it keeps every character.
         agent.turns.push(Turn::Tool {
             name: TOOL_RUN_COMMAND.to_owned(),
             label: "run_command".to_owned(),
             output: big.clone(),
             failed: false,
         });
-        agent.repair_history(SMALL_WINDOW);
-        let result = |index: usize| match &agent.history[index] {
-            ApiMessage::Tool { content, .. } => content.clone(),
-            other => panic!("expected a tool result, got {other:?}"),
-        };
-        // Two turns back is still what the model is working from; older ones are cut down.
-        assert_eq!(result(11), big, "the newest result is untouched");
-        assert_eq!(result(8), big, "the turn before it keeps its result");
-        let old = result(2);
-        assert!(old.chars().count() < 400, "the old result is {old:?}");
-        assert!(old.contains("kept in the transcript"), "{old}");
+        agent.repair_history();
+        for (index, message) in agent.history.iter().enumerate() {
+            if let ApiMessage::Tool { content, .. } = message {
+                assert_eq!(
+                    content, &big,
+                    "result {index} was rewritten, invalidating the cached prefix"
+                );
+            }
+        }
         assert_eq!(
             agent.turns[0].clone(),
             Turn::Tool {
@@ -7896,34 +7853,6 @@ mod tests {
                 failed: false,
             },
             "the transcript keeps the whole result"
-        );
-    }
-
-    #[test]
-    fn a_short_history_keeps_its_results_whole() {
-        let mut agent = Agent::new();
-        for step in 0..4 {
-            agent.history.push(ApiMessage::Assistant {
-                content: String::new(),
-                reasoning_content: None,
-                tool_calls: vec![ApiToolCall {
-                    id: format!("c{step}"),
-                    name: TOOL_RUN_COMMAND.to_owned(),
-                    arguments: "{}".to_owned(),
-                }],
-            });
-            agent.history.push(ApiMessage::Tool {
-                tool_call_id: format!("c{step}"),
-                content: "y".repeat(600),
-            });
-        }
-        agent.repair_history(WIDE_WINDOW);
-        // Rewriting a message the provider already cached costs more than the stub saves.
-        assert!(
-            agent
-                .history
-                .iter()
-                .all(|message| !matches!(message, ApiMessage::Tool { content, .. } if content.len() < 600))
         );
     }
 
@@ -8168,12 +8097,12 @@ mod tests {
             });
         }
 
-        // Four exchanges, the last two kept: the cut lands on a user message.
-        let cut = agent.compact_split(4).expect("half the chat can be folded");
-        assert_eq!(cut, 4);
-        assert!(agent.folded_text(cut).contains("question 0"));
+        // Four exchanges, the last two kept: the span ends at a user message.
+        let span = agent.compact_split(4).expect("half the chat can be folded");
+        assert_eq!(span, CompactSpan { start: 0, end: 4 });
+        assert!(agent.folded_text(span).contains("question 0"));
 
-        assert_eq!(agent.fold(cut, "Goal: nothing yet"), 4);
+        assert_eq!(agent.fold(span, "Goal: nothing yet"), 4);
         assert_eq!(agent.compacted, ["Goal: nothing yet"]);
         assert_eq!(
             agent.history.first(),
@@ -8193,6 +8122,67 @@ mod tests {
         );
         assert_eq!(agent.history.len(), 4);
         assert_eq!(agent.turns.len(), 4);
+    }
+
+    #[test]
+    fn a_long_single_prompt_folds_completed_tool_rounds_but_keeps_the_prompt() {
+        let mut agent = Agent::new();
+        assert!(agent.push_user("find why the daemon restarts", UserMeta::default()));
+        for step in 0..5 {
+            agent.history.push(ApiMessage::Assistant {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![ApiToolCall {
+                    id: format!("c{step}"),
+                    name: TOOL_RUN_COMMAND.to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            });
+            agent.history.push(ApiMessage::Tool {
+                tool_call_id: format!("c{step}"),
+                content: format!("output from round {step}"),
+            });
+            agent.turns.push(Turn::Tool {
+                name: TOOL_RUN_COMMAND.to_owned(),
+                label: format!("round {step}"),
+                output: format!("output from round {step}"),
+                failed: false,
+            });
+        }
+
+        let span = agent.compact_split(6).expect("tool rounds can be folded after the prompt");
+        assert_eq!(span.start, 1, "the first prompt stays in front of the folded rounds");
+        assert!(span.end > span.start);
+        assert!(
+            !matches!(agent.history[span.end], ApiMessage::Tool { .. }),
+            "the kept tail begins with a whole round, never a stray tool result"
+        );
+        let folded = agent.folded_text(span);
+        assert!(folded.contains("find why the daemon restarts"), "{folded}");
+        assert!(folded.contains("output from round 0"), "{folded}");
+
+        let turns = agent.turns.len();
+        assert_eq!(agent.fold(span, "Goal: daemon restart investigated"), 0);
+        assert_eq!(agent.turns.len(), turns, "the transcript keeps the work as it was");
+        assert_eq!(
+            agent.history.first(),
+            Some(&ApiMessage::User {
+                content: "find why the daemon restarts".to_owned(),
+                images: Vec::new(),
+            })
+        );
+        let mut answered = std::collections::HashSet::new();
+        for message in &agent.history {
+            match message {
+                ApiMessage::Assistant { tool_calls, .. } => {
+                    answered.extend(tool_calls.iter().map(|call| call.id.clone()));
+                }
+                ApiMessage::Tool { tool_call_id, .. } => {
+                    assert!(answered.contains(tool_call_id), "orphan tool result {tool_call_id}");
+                }
+                ApiMessage::User { .. } => {}
+            }
+        }
     }
 
     #[test]
@@ -8231,10 +8221,10 @@ mod tests {
         });
 
         // The tail has to start at a user message, never at a tool result.
-        let cut = agent.compact_split(2).expect("one exchange can be folded");
-        assert_eq!(cut, 3, "the tail starts at the second question");
-        assert!(matches!(agent.history[cut], ApiMessage::User { .. }));
-        agent.fold(cut, "Goal: uptime checked");
+        let span = agent.compact_split(2).expect("one exchange can be folded");
+        assert_eq!(span, CompactSpan { start: 0, end: 3 }, "the tail starts at the second question");
+        assert!(matches!(agent.history[span.end], ApiMessage::User { .. }));
+        agent.fold(span, "Goal: uptime checked");
         assert!(matches!(agent.history.first(), Some(ApiMessage::User { .. })));
     }
 
@@ -8252,8 +8242,8 @@ mod tests {
                 images: Vec::new(),
             });
         }
-        let cut = agent.compact_split(2).expect("a split");
-        agent.fold(cut, "first");
+        let span = agent.compact_split(2).expect("a split");
+        agent.fold(span, "first");
         for step in 0..4 {
             let text = format!("more {step}");
             agent.turns.push(Turn::User {
@@ -8265,8 +8255,8 @@ mod tests {
                 images: Vec::new(),
             });
         }
-        let cut = agent.compact_split(2).expect("a split");
-        agent.fold(cut, "second");
+        let span = agent.compact_split(2).expect("a split");
+        agent.fold(span, "second");
         assert_eq!(
             agent.compacted,
             ["first", "second"],
@@ -8286,8 +8276,8 @@ mod tests {
                     images: Vec::new(),
                 });
             }
-            if let Some(cut) = agent.compact_split(2) {
-                agent.fold(cut, &format!("section {step}"));
+            if let Some(span) = agent.compact_split(2) {
+                agent.fold(span, &format!("section {step}"));
             }
         }
         assert_eq!(agent.compacted.len(), COMPACTED_SECTIONS_KEPT);
@@ -8322,6 +8312,25 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_hit_share_comes_from_the_providers_last_usage() {
+        let mut agent = Agent::new();
+        assert_eq!(agent.last_cache_hit_share(), None);
+        agent.usage.push(CallUsage {
+            input: 1_000,
+            cached: 800,
+            ..Default::default()
+        });
+        assert_eq!(agent.last_cache_hit_share(), Some(80));
+        agent.usage.push(CallUsage {
+            input: 1_000,
+            cached: 0,
+            estimated: true,
+            ..Default::default()
+        });
+        assert_eq!(agent.last_cache_hit_share(), None);
+    }
+
+    #[test]
     fn rewinding_after_a_compaction_lines_up_with_the_history() {
         let mut agent = Agent::new();
         for step in 0..4 {
@@ -8336,8 +8345,8 @@ mod tests {
                 stopped: false,
             });
         }
-        let cut = agent.compact_split(2).expect("the older half can be folded");
-        agent.fold(cut, "Goal: earlier questions");
+        let span = agent.compact_split(2).expect("the older half can be folded");
+        agent.fold(span, "Goal: earlier questions");
         // Transcript and history carry the same user turns again.
         let index = agent
             .turns
@@ -8387,9 +8396,9 @@ mod tests {
         });
 
         // The split never lands on the note, so the tail keeps the last question.
-        let cut = agent.compact_split(2).expect("the first exchange can be folded");
-        assert_eq!(cut, 2);
-        agent.fold(cut, "Goal: question 0");
+        let span = agent.compact_split(2).expect("the first exchange can be folded");
+        assert_eq!(span, CompactSpan { start: 0, end: 2 });
+        agent.fold(span, "Goal: question 0");
         assert_eq!(
             agent.turns.first(),
             Some(&Turn::User {

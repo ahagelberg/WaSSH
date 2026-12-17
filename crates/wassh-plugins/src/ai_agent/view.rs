@@ -19,8 +19,8 @@ use wassh_ui::widgets::{
 };
 
 use super::agent::{
-    Agent, AgentQuestion, Phase, SUMMARY_SYSTEM_PROMPT, Subagent, SubagentEnd, SubagentState,
-    ToolSettings, Turn, UsageLog, UserMeta, Waiting,
+    Agent, AgentQuestion, CompactSpan, Phase, SUMMARY_SYSTEM_PROMPT, Subagent, SubagentEnd,
+    SubagentState, ToolSettings, Turn, UsageLog, UserMeta, Waiting,
     history_from_json, history_to_json, subagents_from_json, subagents_to_json, turns_from_json,
     turns_to_json,
 };
@@ -99,6 +99,12 @@ const SUMMARY_SPLIT_DEPTH: u8 = 8;
 const SUMMARY_SPLIT_MIN_CHARS: usize = 1_000;
 /// Messages that stay when the conversation is compacted.
 const COMPACT_KEEP_MESSAGES: usize = 6;
+/// Share of the model window (%) at which automatic compaction starts when the provider cache
+/// is not keeping old context cheap.
+const COMPACT_PRESSURE_SHARE: usize = 70;
+/// Share of input tokens (%) from the provider's cache above which compaction waits for the
+/// hard context limit instead of invalidating a useful cached prefix.
+const COMPACT_DEFER_CACHE_SHARE: u32 = 50;
 /// Where the compacted part of the conversation sits in the system prompt.
 const COMPACTED_HEADING: &str = "Earlier conversation, compacted:";
 /// Heading of the environment map's digest in the system prompt.
@@ -527,9 +533,9 @@ enum SummaryMode {
 /// A model-list fetch running on its own thread: the provider index and the worker.
 type ModelFetch = (usize, Receiver<Result<Vec<String>, String>>);
 
-/// A summary running on its own thread: what it is for, the history index it folds up to,
+/// A summary running on its own thread: what it is for, the history range it folds,
 /// and the worker.
-type SummaryJob = (SummaryMode, usize, Receiver<Result<String, String>>);
+type SummaryJob = (SummaryMode, CompactSpan, Receiver<Result<String, String>>);
 
 /// A digest of a chat's first prompt being written by the model.
 type TitleJob = Receiver<Result<String, String>>;
@@ -1246,7 +1252,7 @@ fn build_request(
     host: &str,
     environment: &str,
 ) -> CompletionRequest {
-    agent.repair_history(context_window(settings, model));
+    agent.repair_history();
     // A worker is a bot on one task: it gets the bot's brief and method, not this
     // conversation's standing prompt with the script API, tool guidance and map.
     let system = if agent.subagent {
@@ -2557,12 +2563,12 @@ far as the task needs, then answer with what you would change, where, and why."
 
     /// Start a summary of the conversation on a worker thread.
     ///
-    /// `cut` is the history index a compaction folds up to; the other modes summarise the
-    /// whole transcript.
+    /// `span` is the history range a compaction folds; the other modes summarise the whole
+    /// transcript.
     fn start_summary(
         &mut self,
         mode: SummaryMode,
-        cut: usize,
+        span: CompactSpan,
         settings: &serde_json::Map<String, Value>,
         host: &str,
     ) {
@@ -2574,7 +2580,7 @@ far as the task needs, then answer with what you would change, where, and why."
             return;
         };
         let transcript = match mode {
-            SummaryMode::Compact => self.agent.folded_text(cut),
+            SummaryMode::Compact => self.agent.folded_text(span),
             _ => self.agent.transcript_text(),
         };
         let window = context_window(settings, &self.model);
@@ -2638,17 +2644,43 @@ this chat."
             };
             let _ = sender.send(result);
         });
-        self.summary = Some((mode, cut, events));
+        self.summary = Some((mode, span, events));
+    }
+
+    /// Whether the conversation is under enough context pressure to compact.
+    ///
+    /// A cache-friendly request keeps the old history intact while the provider serves it
+    /// from its prompt cache; a cache reset only pays off once the context is near the hard
+    /// fit limit or the provider is billing the old history in full again.
+    fn compaction_due(&mut self, window: usize) -> bool {
+        let overhead = if self.agent.prompt_chars == 0 {
+            PROMPT_OVERHEAD_TOKENS
+        } else {
+            self.agent.prompt_chars / CHARS_PER_TOKEN
+        };
+        let history = self.agent.history_chars() / CHARS_PER_TOKEN;
+        let used = history.saturating_add(overhead);
+        let hard_limit = window.saturating_sub(MAX_TOKENS as usize);
+        if used >= hard_limit {
+            return true;
+        }
+        if used.saturating_mul(100) < window.saturating_mul(COMPACT_PRESSURE_SHARE) {
+            return false;
+        }
+        !self
+            .agent
+            .last_cache_hit_share()
+            .is_some_and(|share| share >= COMPACT_DEFER_CACHE_SHARE)
     }
 
     /// Compact the conversation before it would no longer fit the model's context window.
     ///
-    /// Only an idle chat is compacted: folding under a running turn would take away what it
-    /// is answering.
+    /// Runs between tool rounds as well as when the chat is idle: folding a completed round
+    /// keeps the next request inside the window. A cached prefix is left alone until the hard
+    /// limit makes compaction unavoidable.
     fn compact_if_needed(&mut self, settings: &serde_json::Map<String, Value>, host: &str) {
         if self.summary.is_some()
             || self.agent.blocked()
-            || self.agent.needs_reply
             || self.editing.is_some()
             || !self.queued.is_empty()
             // A fold that failed is not asked for again: the chat is left as it is and the
@@ -2662,22 +2694,14 @@ this chat."
             return;
         }
         let window = context_window(settings, &self.model);
-        // Measured from the last request, so a conversation is compacted against what its
-        // loaded scopes actually cost rather than a guess.
-        let overhead = if self.agent.prompt_chars == 0 {
-            PROMPT_OVERHEAD_TOKENS
-        } else {
-            self.agent.prompt_chars / CHARS_PER_TOKEN
-        };
-        let budget = window.saturating_sub(MAX_TOKENS as usize + overhead);
-        if self.agent.history_chars() / CHARS_PER_TOKEN <= budget {
+        if !self.compaction_due(window) {
             return;
         }
-        let Some(cut) = self.agent.compact_split(COMPACT_KEEP_MESSAGES) else {
+        let Some(span) = self.agent.compact_split(COMPACT_KEEP_MESSAGES) else {
             return;
         };
         self.compact_auto = true;
-        self.start_summary(SummaryMode::Compact, cut, settings, host);
+        self.start_summary(SummaryMode::Compact, span, settings, host);
         // A fold that never started — no provider to ask, say — would otherwise be asked
         // for again on the next frame, with the same warning.
         if self.summary.is_none() {
@@ -2697,19 +2721,19 @@ this chat."
             self.report_error(COMPACT_BUSY);
             return;
         }
-        let Some(cut) = self.agent.compact_split(COMPACT_KEEP_MESSAGES) else {
+        let Some(span) = self.agent.compact_split(COMPACT_KEEP_MESSAGES) else {
             self.agent
                 .turns
                 .push(Turn::Notice(COMPACT_EMPTY.to_owned()));
             return;
         };
         self.compact_auto = false;
-        self.start_summary(SummaryMode::Compact, cut, settings, host);
+        self.start_summary(SummaryMode::Compact, span, settings, host);
     }
 
     /// Collect a finished summary.
     fn poll_summary(&mut self) {
-        let Some((mode, cut, events)) = &self.summary else {
+        let Some((mode, span, events)) = &self.summary else {
             return;
         };
         let ready = match events.try_recv() {
@@ -2723,7 +2747,7 @@ this chat."
             return;
         };
         let mode = *mode;
-        let cut = *cut;
+        let span = *span;
         let automatic = self.compact_auto;
         self.summary = None;
         self.compact_auto = false;
@@ -2762,7 +2786,7 @@ summary."
             Ok(summary) => {
                 if mode == SummaryMode::Compact {
                     self.compact_failed = false;
-                    self.agent.fold(cut, &summary);
+                    self.agent.fold(span, &summary);
                     self.agent
                         .turns
                         .insert(0, Turn::Notice(format!("{COMPACTED_NOTICE}\n{summary}")));
@@ -3006,8 +3030,18 @@ summary."
             "compact" => self.compact_now(settings, host),
             "plan" => self.agent.plan = true,
             "agent" => self.agent.plan = false,
-            "summary" | "context" => self.start_summary(SummaryMode::Summary, 0, settings, host),
-            "transfer" => self.start_summary(SummaryMode::Transfer, 0, settings, host),
+            "summary" | "context" => self.start_summary(
+                SummaryMode::Summary,
+                CompactSpan::default(),
+                settings,
+                host,
+            ),
+            "transfer" => self.start_summary(
+                SummaryMode::Transfer,
+                CompactSpan::default(),
+                settings,
+                host,
+            ),
             _ => {}
         }
     }
@@ -6223,7 +6257,6 @@ script normally stops after {} seconds of JavaScript.",
         self.agent.now_ms = wassh_core::time::now_ms();
         self.poll_summary();
         self.poll_picker();
-        self.compact_if_needed(context.settings, &context.host_label);
         self.tick_chat(context, &mut session);
 
         if self.chats.iter().any(StoredChat::needs_poll) {
@@ -6357,7 +6390,10 @@ script normally stops after {} seconds of JavaScript.",
         // A message typed during the last run joins the conversation before the next
         // request is built, so the model sees it.
         self.agent.flush_injected();
-        if self.agent.take_needs_reply() {
+        self.compact_if_needed(context.settings, &context.host_label);
+        // A compaction started between tool rounds holds the owed request until the fold is
+        // ready, so the next request does not race the summary that replaces its history.
+        if self.summary.is_none() && self.agent.take_needs_reply() {
             match self.ready() {
                 Ok(()) => {
                     if let Some(request) =
@@ -8460,13 +8496,13 @@ mod tests {
         .expect("the refused part was not split");
         assert_eq!(summary, "Goal: ship the daemon");
 
-        let sent: Vec<String> = requests.try_iter().collect();
-        assert_eq!(
-            sent.len(),
-            3,
-            "the part, then its two halves: {} requests",
-            sent.len()
-        );
+        let sent: Vec<String> = (0..3)
+            .map(|_| {
+                requests
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("the part, then its two halves were sent")
+            })
+            .collect();
         assert!(
             !sent[0].contains("Previous summary"),
             "the whole part is asked first"
@@ -8744,7 +8780,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&mut plugin, &mut settings, &ctx, Vec::new());
         let (_sender, events) = std::sync::mpsc::channel();
-        plugin.summary = Some((SummaryMode::Compact, 2, events));
+        plugin.summary = Some((SummaryMode::Compact, CompactSpan { start: 0, end: 2 }, events));
         let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
         let texts: Vec<&str> = rows.iter().map(|(_, _, text)| text.as_str()).collect();
         assert!(
@@ -8763,6 +8799,183 @@ mod tests {
             "the disabled composer took text: {:?}",
             plugin.draft
         );
+    }
+
+    #[test]
+    fn a_warm_provider_cache_defers_compaction_until_the_hard_limit() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.prompt_chars = CHARS_PER_TOKEN * 1_000;
+        // 20k window, 4k output reserve: hard limit 15,904 tokens; pressure starts at 14,000.
+        plugin.agent.push_user(&"x".repeat(CHARS_PER_TOKEN * 13_500), UserMeta::default());
+        assert!(
+            plugin.compaction_due(20_000),
+            "without cache evidence, pressure compacts"
+        );
+
+        let call = |cached| super::super::agent::CallUsage {
+            input: 15_000,
+            cached,
+            ..Default::default()
+        };
+        plugin.agent.usage.push(call(12_000));
+        assert!(
+            !plugin.compaction_due(20_000),
+            "a warm cache defers compaction"
+        );
+        plugin.agent.usage.push(call(1_000));
+        assert!(
+            plugin.compaction_due(20_000),
+            "a cold cache compacts at the pressure threshold"
+        );
+        plugin.agent.usage.push(call(12_000));
+        plugin.agent.history.push(ApiMessage::User {
+            content: "y".repeat(CHARS_PER_TOKEN * 3_000),
+            images: Vec::new(),
+        });
+        assert!(
+            plugin.compaction_due(20_000),
+            "the hard limit compacts even with a warm cache"
+        );
+    }
+
+    #[test]
+    fn automatic_compaction_runs_between_tool_rounds() {
+        let mut plugin = AiAgent::default();
+        plugin.providers.push(ProviderConfig {
+            id: "local".to_owned(),
+            name: "Local".to_owned(),
+            protocol: Protocol::Openai,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            models: vec!["test-model".to_owned()],
+            embedding_model: None,
+        });
+        plugin.model = "test-model".to_owned();
+        plugin.agent.prompt_chars = CHARS_PER_TOKEN * 1_000;
+        plugin
+            .agent
+            .push_user(&"x".repeat(CHARS_PER_TOKEN * 13_500), UserMeta::default());
+        for step in 0..4 {
+            plugin.agent.history.push(ApiMessage::Assistant {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![crate::ai_agent::protocol::ApiToolCall {
+                    id: format!("c{step}"),
+                    name: "read_file".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            });
+            plugin.agent.history.push(ApiMessage::Tool {
+                tool_call_id: format!("c{step}"),
+                content: "result".to_owned(),
+            });
+        }
+        plugin.agent.needs_reply = true;
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            SETTING_MODEL_CONTEXTS.to_owned(),
+            json!([{ "model": "test-model", "tokens": 20_000 }]),
+        );
+
+        plugin.compact_if_needed(&settings, "dev");
+        assert!(plugin.summary.is_some(), "the owed round was not compacted");
+        assert!(plugin.compact_auto);
+        assert!(plugin.agent.needs_reply, "the owed reply is preserved");
+    }
+
+    #[test]
+    fn a_compacting_chat_holds_the_owed_reply_until_the_fold_lands() {
+        let mut plugin = AiAgent::default();
+        assert!(plugin.agent.push_user("do the work", UserMeta::default()));
+        plugin.agent.needs_reply = true;
+        let (_sender, events) = std::sync::mpsc::channel();
+        plugin.summary = Some((
+            SummaryMode::Compact,
+            CompactSpan { start: 0, end: 1 },
+            events,
+        ));
+        let mut settings = serde_json::Map::new();
+        let mut context = undrawn(&mut settings, SessionStatus::Connected);
+        plugin.poll(&mut context);
+        assert!(
+            plugin.agent.needs_reply,
+            "the next request started while the fold was still running"
+        );
+        assert!(!plugin.agent.busy());
+    }
+
+    #[test]
+    fn a_single_prompt_chat_compacts_from_raw_tool_output() {
+        const SUMMARY: &str = "{\"choices\":[{\"message\":{\"content\":\"Goal: daemon restarts\"}}]}";
+        const MODELS: &str = "{\"data\":[{\"id\":\"test-model\"}]}";
+        let (base_url, requests) = answering("application/json", SUMMARY, MODELS);
+        let mut settings: serde_json::Map<String, Value> = [(
+            PROVIDERS_KEY.to_owned(),
+            json!([{ "id": "local", "name": "Local", "protocol": "openai",
+                     "baseUrl": base_url, "models": ["test-model"] }]),
+        )]
+        .into_iter()
+        .collect();
+        let mut plugin = AiAgent::default();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        plugin.model = "test-model".to_owned();
+        assert!(plugin
+            .agent
+            .push_user("why is the daemon restarting?", UserMeta::default()));
+        for step in 0..5 {
+            plugin.agent.history.push(ApiMessage::Assistant {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![crate::ai_agent::protocol::ApiToolCall {
+                    id: format!("c{step}"),
+                    name: "read_file".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+            });
+            plugin.agent.history.push(ApiMessage::Tool {
+                tool_call_id: format!("c{step}"),
+                content: format!("raw finding {step}"),
+            });
+            plugin.agent.turns.push(Turn::Tool {
+                name: "read_file".to_owned(),
+                label: format!("round {step}"),
+                output: format!("raw finding {step}"),
+                failed: false,
+            });
+        }
+
+        plugin.compact_now(&settings, "dev");
+        assert!(
+            plugin.summary.is_some(),
+            "a single long prompt could not be compacted"
+        );
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the summariser was called");
+        assert!(
+            request.contains("why is the daemon restarting?"),
+            "the summary lost the prompt: {request}"
+        );
+        assert!(
+            request.contains("raw finding 0"),
+            "the summary saw rewritten tool output: {request}"
+        );
+
+        for _ in 0..50 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+            if !plugin.agent.compacted.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(plugin.agent.compacted, ["Goal: daemon restarts"]);
+        assert!(matches!(
+            plugin.agent.history.first(),
+            Some(ApiMessage::User { content, .. }) if content == "why is the daemon restarting?"
+        ));
+        assert!(plugin.agent.turns.iter().any(
+            |turn| matches!(turn, Turn::Tool { output, .. } if output == "raw finding 0")
+        ));
     }
 
     #[test]
@@ -10078,7 +10291,11 @@ mod tests {
             },
         ];
         let (summary_sender, summary_events) = std::sync::mpsc::channel();
-        plugin.summary = Some((SummaryMode::Compact, 1, summary_events));
+        plugin.summary = Some((
+            SummaryMode::Compact,
+            CompactSpan { start: 0, end: 1 },
+            summary_events,
+        ));
         plugin.compact_auto = true;
         let ctx = egui::Context::default();
         frame(&mut plugin, &mut settings, &ctx, Vec::new());

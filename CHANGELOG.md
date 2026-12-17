@@ -22,6 +22,12 @@
 
 - Host groups can be reordered by dragging their headers again, with a line marking where the
   group lands.
+- A long agent run no longer loses what it already read and loops over the same files. Old
+  tool results stay in the provider history instead of being replaced with placeholders, so the
+  prompt cache remains intact and the model keeps its findings. Automatic compaction now waits
+  while the provider cache is keeping the history cheap, and compacts between tool rounds when
+  it is needed. It can also compact a long single-prompt run, and the summary keeps the goal,
+  findings, changes, checks, decisions and next step.
 
 ## [2.0.23] - 2026-12-07
 

@@ -439,6 +439,25 @@ impl OpenAiStream {
     }
 }
 
+/// Anthropic reports input, cache writes and cache reads as separate counts. The request's
+/// input is all three, while only cache reads came from the prompt cache.
+fn anthropic_usage(usage: &Value) -> Usage {
+    let read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let created = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    Usage {
+        input: input
+            .saturating_add(created)
+            .saturating_add(read)
+            .min(u32::MAX as u64) as u32,
+        output: usage["output_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32,
+        cached_input: read.min(u32::MAX as u64) as u32,
+    }
+}
+
 /// Accumulates an Anthropic stream.
 #[derive(Default)]
 pub struct AnthropicStream {
@@ -487,12 +506,7 @@ impl AnthropicStream {
                 None
             }
             "message_start" => {
-                let usage = &json["message"]["usage"];
-                self.usage = Some(Usage {
-                    input: usage["input_tokens"].as_u64().unwrap_or(0) as u32,
-                    output: 0,
-                    cached_input: usage["cache_read_input_tokens"].as_u64().unwrap_or(0) as u32,
-                });
+                self.usage = Some(anthropic_usage(&json["message"]["usage"]));
                 None
             }
             "message_delta" => {
@@ -832,13 +846,7 @@ pub fn complete_blocking(request: &CompletionRequest) -> Result<Completion, Stri
                 reasoning_content: None,
                 tool_calls,
                 stop_reason: json["stop_reason"].as_str().map(str::to_owned),
-                usage: Some(Usage {
-                    input: json["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32,
-                    output: json["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32,
-                    cached_input: json["usage"]["cache_read_input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0) as u32,
-                }),
+                usage: Some(anthropic_usage(&json["usage"])),
             })
         }
     }
@@ -1136,6 +1144,7 @@ mod tests {
     fn an_anthropic_stream_collects_text_and_tool_use() {
         let mut stream = AnthropicStream::default();
         let payloads = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":70,"output_tokens":1}}}"#,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#,
             r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"run_command"}}"#,
@@ -1156,6 +1165,9 @@ mod tests {
         assert_eq!(completion.tool_calls[0].id, "toolu_1");
         assert_eq!(completion.tool_calls[0].name, "run_command");
         assert_eq!(completion.tool_calls[0].arguments, r#"{"command":"uptime"}"#);
+        let usage = completion.usage.expect("usage");
+        assert_eq!(usage.input, 100, "the request carried all three input counts");
+        assert_eq!(usage.cached_input, 70);
     }
 
     #[test]
