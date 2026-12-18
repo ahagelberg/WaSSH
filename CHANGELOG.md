@@ -22,6 +22,10 @@
 
 - Host groups can be reordered by dragging their headers again, with a line marking where the
   group lands.
+- The agent no longer prompts itself to run a build, test or linter after changing files; tasks
+  that have no such check finish without it.
+- Settings rows no longer widen the content column and push widgets past the right edge of the
+  Options and Host settings windows.
 - A long agent run no longer loses what it already read and loops over the same files. Old
   tool results stay in the provider history instead of being replaced with placeholders, so the
   prompt cache remains intact and the model keeps its findings. Automatic compaction now waits

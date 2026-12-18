@@ -1234,9 +1234,8 @@ fn row(
         );
         // A child ui shrinks to the width it used; pad back out to the full label column so
         // every control starts at the same x whatever the label's length.
-        let gap = ui.spacing().item_spacing.x;
         let used = (ui.cursor().left() - start).max(0.0);
-        ui.add_space((label_width - used - gap).max(0.0) + ROW_GAP);
+        ui.add_space((label_width + ROW_GAP - used).max(0.0));
         ui.allocate_ui_with_layout(
             Vec2::new(control, 0.0),
             Layout::top_down(Align::Min),
@@ -5101,6 +5100,56 @@ mod tests {
             .collect();
         rows.sort();
         rows
+    }
+
+    #[test]
+    fn the_ai_agent_options_stay_inside_the_panel() {
+        let size = Vec2::new(1175.0, 765.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let panel = Rect::from_center_size(
+            screen.center(),
+            Vec2::new(
+                DIALOG_MAX_WIDTH.min(size.x - 48.0).max(480.0),
+                DIALOG_MAX_HEIGHT.min(size.y - 48.0).max(320.0),
+            ),
+        );
+        let ctx = Context::default();
+        let mut dialogs = Dialogs {
+            options: Some(OptionsState::new(&ai_agent_settings(2))),
+            ..Dialogs::default()
+        };
+        let mut shapes = Vec::new();
+        for step in 0..12 {
+            if let Some(state) = dialogs.options.as_mut() {
+                state.nav.scroll_to = Some(OPTION_SECTIONS.len());
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(step) * 0.05),
+                ..Default::default()
+            };
+            let palette = Palette::dark();
+            let mut output = ctx.run_pass(input, |ctx| {
+                let _ = dialogs.show(ctx, &palette, &[], ENABLED_NONE, 0);
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+        }
+        for clipped in &shapes {
+            let painted = clipped.shape.visual_bounding_rect();
+            if painted.width() >= size.x - 1.0 || painted.max.x <= panel.right() + 0.5 {
+                continue;
+            }
+            if matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text().is_empty()) {
+                continue;
+            }
+            assert!(
+                painted.max.x <= panel.right(),
+                "{:?} is painted at {painted:?}, past the panel edge {}",
+                clipped.shape,
+                panel.right()
+            );
+        }
     }
 
     #[test]
