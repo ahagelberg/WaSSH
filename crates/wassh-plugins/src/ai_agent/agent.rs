@@ -1978,13 +1978,19 @@ impl Agent {
     }
 
     /// Whether the running script has outlived its budget and the grace that follows it.
+    ///
+    /// Waiting for the user to answer a question does not count, so the run stays alive
+    /// while the question card is open.
     fn script_outlived_its_run(&self) -> bool {
+        if matches!(self.phase, Some(Phase::Asking { .. })) {
+            return false;
+        }
         self.script
             .as_ref()
             .is_some_and(|run| std::time::Instant::now() >= run.deadline)
     }
 
-    /// Stop a script that has outlived its budget, waiting included.
+    /// Stop a script that has outlived its budget, waiting on tools included.
     ///
     /// A tool that never answers would otherwise hold the run — and the conversation — for
     /// as long as the user leaves it, because time spent waiting does not count against the
@@ -3047,6 +3053,13 @@ maxChars (cap {}) if the rest matters.]",
         let Some((_, id)) = run.inner.take() else {
             return;
         };
+        // The wait for the user's answer is handed back to the run, so the question does
+        // not use up the run's time.
+        if call.name == TOOL_ASK_USER
+            && let Some(since) = run.since
+        {
+            run.deadline += since.elapsed();
+        }
         run.since = None;
         if let Some(row) = run.calls.last_mut()
             && row.name == call.name
@@ -7568,6 +7581,68 @@ mod tests {
         assert!(content.contains("ran for more than 20 seconds"), "{content}");
         assert!(content.contains("run_command_background"), "{content}");
         assert!(agent.needs_reply);
+    }
+
+    #[test]
+    fn a_script_waiting_for_an_answer_is_not_timed_out() {
+        let mut agent = Agent::new();
+        let mut fake = FakeSession::default();
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.begin_tool(
+                ApiToolCall {
+                    id: "c1".to_owned(),
+                    name: TOOL_RUN_SCRIPT.to_owned(),
+                    arguments: serde_json::json!({
+                        "code": "await tools.ask_user({ question: 'Which file?' });\nreturn 'done';"
+                    })
+                    .to_string(),
+                },
+                &mut session,
+            );
+        }
+        for _ in 0..SCRIPT_POLL_STEPS {
+            if agent.asking() {
+                break;
+            }
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.poll(&mut session);
+            std::thread::yield_now();
+        }
+        assert!(agent.asking(), "the script asked the user");
+        // Both the run deadline and the call's own limit are long past.
+        {
+            let run = agent.script.as_mut().expect("the script is running");
+            run.deadline = std::time::Instant::now() - std::time::Duration::from_millis(1);
+            run.since = Some(
+                std::time::Instant::now()
+                    - std::time::Duration::from_millis(script::MAX_CALL_MS + 1),
+            );
+        }
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.poll(&mut session);
+        }
+        assert!(agent.asking(), "the question waits for the user, not a timeout");
+        assert!(agent.script.is_some(), "the run stays alive");
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.answer(&["notes.txt".to_owned()], &mut session);
+        }
+        drive_script(&mut agent, &mut fake);
+        assert!(agent.script.is_none(), "the run finished after the answer");
+        let Some(Turn::Script { result, failed, .. }) = agent
+            .turns
+            .iter()
+            .find(|turn| matches!(turn, Turn::Script { .. }))
+        else {
+            panic!("expected the script turn");
+        };
+        assert!(!failed, "{result:?}");
+        assert!(
+            result.as_deref().is_some_and(|text| text.contains("done")),
+            "{result:?}"
+        );
     }
 
     #[test]

@@ -1679,7 +1679,8 @@ anything else yourself, and the user switches to Agent mode to carry the plan ou
 and a failed call throws. A script gets {} seconds of JavaScript — time spent waiting on a \
 tool does not count — and up to {} tool calls; one call that has not answered within {} \
 seconds fails with a timeout, and the run as a whole ends {} seconds after its budget, \
-waiting included, so a command that never answers stops the script instead of the round. Pass \
+waiting on tools included — time spent waiting for the user to answer `ask_user` does not \
+count — so a command that never answers stops the script instead of the round. Pass \
 `timeoutSeconds` to ask for a longer run than {} seconds, \
 up to {}; the user is asked to approve it. Pass `background: true` to run it beside the \
 conversation and collect it later with `script_result {{ id }}`. Run multiple tool calls in one \

@@ -12,7 +12,8 @@
 //! does not answer within [`MAX_CALL_MS`] is failed by the agent, so a command that hangs
 //! rejects the promise instead of stalling the run forever. The run as a whole is held to
 //! its budget plus [`RUN_GRACE_MS`], so waiting on tools cannot stretch a twenty-second
-//! script into an hour of silence.
+//! script into an hour of silence; waiting for the user to answer `ask_user` does not count
+//! against it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

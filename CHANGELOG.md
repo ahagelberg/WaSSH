@@ -25,6 +25,8 @@
 
 ### Fixed
 
+- A script waiting for an answer to `ask_user` no longer times out while the question is
+  open: the wait is not counted against its run.
 - AI agent compaction no longer runs while a chat is in Plan mode, so a plan in the
   conversation is not folded away.
 - Host groups can be reordered by dragging their headers again, with a line marking where the
