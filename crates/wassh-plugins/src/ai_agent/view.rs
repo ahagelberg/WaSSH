@@ -19,8 +19,8 @@ use wassh_ui::widgets::{
 };
 
 use super::agent::{
-    Agent, AgentQuestion, CompactSpan, Phase, SUMMARY_SYSTEM_PROMPT, Subagent, SubagentEnd,
-    SubagentState, ToolSettings, Turn, UsageLog, UserMeta, Waiting,
+    Agent, AgentQuestion, CompactSpan, Phase, PlanStore, SUMMARY_SYSTEM_PROMPT, Subagent,
+    SubagentEnd, SubagentState, ToolSettings, Turn, UsageLog, UserMeta, Waiting,
     history_from_json, history_to_json, subagents_from_json, subagents_to_json, turns_from_json,
     turns_to_json,
 };
@@ -101,7 +101,7 @@ const SUMMARY_SPLIT_MIN_CHARS: usize = 1_000;
 const COMPACT_KEEP_MESSAGES: usize = 6;
 /// Share of the model window (%) at which automatic compaction starts when the provider cache
 /// is not keeping old context cheap.
-const COMPACT_PRESSURE_SHARE: usize = 70;
+const COMPACT_PRESSURE_SHARE: usize = 90;
 /// Share of input tokens (%) from the provider's cache above which compaction waits for the
 /// hard context limit instead of invalidating a useful cached prefix.
 const COMPACT_DEFER_CACHE_SHARE: u32 = 50;
@@ -197,6 +197,8 @@ on the host. Click for Plan mode, where it only reads.";
 const MIN_SELECT_ROOM: f32 = 80.0;
 /// Tooltip of the Compact button.
 const COMPACT_HINT: &str = "Fold the older part of this chat into a summary now.";
+/// Tooltip of the Compact button while Plan mode is on.
+const COMPACT_PLAN_HINT: &str = "Compaction is off in Plan mode; switch to Agent mode to fold the chat.";
 /// Caption of the Compact button.
 const COMPACT_LABEL: &str = "Compact";
 /// Caption of the button that opens the usage view.
@@ -245,6 +247,8 @@ const USAGE_INPUT_ROWS: usize = 5;
 const LEGEND_DOT_SIZE: f32 = 8.0;
 /// Said when Compact is pressed while a run is in flight.
 const COMPACT_BUSY: &str = "Stop the run before compacting the chat.";
+/// Said when compaction is asked for in Plan mode.
+const COMPACT_PLAN_MODE: &str = "Compaction is off in Plan mode; switch to Agent mode to compact the chat.";
 /// The bar's caption while the older part of the chat is folded into a summary.
 const COMPACTING_LABEL: &str = "Compacting the chat…";
 /// The bar's caption while a summary is being written.
@@ -580,6 +584,90 @@ enum ChatConnection {
     Unavailable,
 }
 
+/// Chats shared by the AI panels on one host.
+///
+/// Each panel keeps its own open chat and draft, while every chat a panel files or updates
+/// is published here so another panel on the same host lists and opens it.
+#[derive(Default)]
+pub struct SharedChats {
+    records: std::collections::BTreeMap<u64, SharedRecord>,
+    removed: std::collections::BTreeMap<u64, u64>,
+    next_rev: u64,
+    seeded: bool,
+    /// Plans saved for this host, shared by its chats.
+    pub plans: std::rc::Rc<std::cell::RefCell<PlanStore>>,
+}
+
+struct SharedRecord {
+    chat: Value,
+    rev: u64,
+}
+
+impl SharedChats {
+    /// Seed the store from the conversation a host already had stored.
+    fn ensure_seeded(&mut self, stored: Option<&Value>) {
+        if self.seeded {
+            return;
+        }
+        self.seeded = true;
+        let Some(stored) = stored else {
+            return;
+        };
+        self.plans.borrow_mut().seed(stored.get("plans"));
+        if let Some(chats) = stored.get("chats").and_then(Value::as_array) {
+            for (index, chat) in chats.iter().enumerate() {
+                let created = chat["created"].as_u64().unwrap_or(index as u64 + 1);
+                if created == 0 {
+                    continue;
+                }
+                let mut chat = chat.clone();
+                if let Some(map) = chat.as_object_mut() {
+                    map.insert("created".to_owned(), json!(created));
+                }
+                self.upsert(created, chat);
+            }
+        }
+        let created = stored["created"].as_u64().unwrap_or(0);
+        let has_turns = stored["turns"].as_array().is_some_and(|turns| !turns.is_empty());
+        if created != 0 && has_turns {
+            self.upsert(created, chat_record_from_conversation(stored));
+        }
+    }
+
+    fn upsert(&mut self, id: u64, chat: Value) -> u64 {
+        self.next_rev += 1;
+        let rev = self.next_rev;
+        self.removed.remove(&id);
+        self.records.insert(id, SharedRecord { chat, rev });
+        rev
+    }
+
+    fn remove(&mut self, id: u64) -> u64 {
+        let had = self.records.remove(&id).is_some();
+        if had || !self.removed.contains_key(&id) {
+            self.next_rev += 1;
+            self.removed.insert(id, self.next_rev);
+            self.next_rev
+        } else {
+            self.removed.get(&id).copied().unwrap_or(self.next_rev)
+        }
+    }
+
+    fn record(&self, id: u64) -> Option<&SharedRecord> {
+        self.records.get(&id)
+    }
+}
+
+/// The chat record for a stored conversation, without its conversation-only fields.
+fn chat_record_from_conversation(stored: &Value) -> Value {
+    let mut chat = stored.clone();
+    if let Some(map) = chat.as_object_mut() {
+        map.remove("version");
+        map.remove("chats");
+    }
+    chat
+}
+
 /// A message typed while a run was in flight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Queued {
@@ -913,6 +1001,14 @@ pub struct AiAgent {
     conversation_saved_streaming: bool,
     /// The chats set aside, as JSON, and the stamp it was built from.
     chats_json: Option<(u64, Value)>,
+    /// Revision of each shared chat this panel last synced with, by chat start stamp.
+    shared_revs: std::collections::BTreeMap<u64, u64>,
+    /// Fingerprint of each chat as this panel last published or pulled it.
+    shared_stamps: std::collections::BTreeMap<u64, u64>,
+    /// Chats this panel dropped that the shared list still holds.
+    shared_removals: std::collections::BTreeSet<u64>,
+    /// Revision of the shared chat list last seen, so a change is written to the pane data.
+    shared_revision: u64,
     /// Set by the popup: rebuild the map on the next frame.
     map_rebuild: bool,
     /// Set by the popup: have the files of the map described by the model.
@@ -1025,6 +1121,10 @@ impl Default for AiAgent {
             conversation_saved_at: 0,
             conversation_saved_streaming: false,
             chats_json: None,
+            shared_revs: std::collections::BTreeMap::new(),
+            shared_stamps: std::collections::BTreeMap::new(),
+            shared_removals: std::collections::BTreeSet::new(),
+            shared_revision: 0,
             map_rebuild: false,
             map_deep_wanted: false,
             map_deep: None,
@@ -1360,7 +1460,8 @@ impl AiAgent {
             else {
                 break;
             };
-            self.chats.remove(index);
+            let dropped = self.chats.remove(index);
+            self.shared_removals.insert(dropped.created);
         }
     }
 
@@ -1540,11 +1641,28 @@ what the report must contain."
         current.push(format!("Current working directory: {}", agent.cwd));
         if agent.plan {
             current.push(
-                "This chat is in Plan mode: every tool offered here only reads. Investigate \
-as far as the question needs, then answer with what you would change, where, and why — you \
-cannot change anything yourself, and the user switches to Agent mode to carry the plan out."
+                "This chat is in Plan mode: every tool offered here only reads, except \
+save_plan, which saves the plan in this host's plan list. Investigate as far as the question \
+needs, keep the plan current with save_plan, list existing plans with list_plans and open one \
+with read_plan, then answer with what you would change, where, and why — you cannot change \
+anything else yourself, and the user switches to Agent mode to carry the plan out."
                     .to_owned(),
             );
+        }
+        if !agent.plan_text.is_empty() {
+            let title = if agent.plan_title.is_empty() {
+                "Plan"
+            } else {
+                agent.plan_title.as_str()
+            };
+            let name = if agent.plan_name.is_empty() {
+                "unsaved"
+            } else {
+                agent.plan_name.as_str()
+            };
+            current.push(String::new());
+            current.push(format!("Saved plan \"{title}\" ({name}):"));
+            current.push(agent.plan_text.clone());
         }
         current.push(String::new());
         let loaded: Vec<&str> = agent.loaded.names().collect();
@@ -1662,10 +1780,19 @@ file and search tools rather than cat, grep, ls or sed."
         ];
         if agent.plan {
             current.push(
-                "This task is in Plan mode: every tool offered here only reads. Investigate as \
-far as the task needs, then answer with what you would change, where, and why."
+                "This task is in Plan mode: every tool offered here only reads, except \
+save_plan, which saves the plan in this host's plan list. Investigate as far as the task \
+needs, then answer with what you would change, where, and why."
                     .to_owned(),
             );
+        }
+        if !agent.plan_text.is_empty() {
+            current.push(String::new());
+            current.push(format!(
+                "Saved plan \"{}\" ({}):",
+                agent.plan_title, agent.plan_name
+            ));
+            current.push(agent.plan_text.clone());
         }
         let loaded: Vec<&str> = agent.loaded.names().collect();
         current.push(if loaded.is_empty() {
@@ -2492,6 +2619,10 @@ far as the task needs, then answer with what you would change, where, and why."
         };
         self.agent.loaded = Loaded::from_json(stored.get("loaded"));
         self.agent.plan = stored["planMode"].as_bool().unwrap_or(false);
+        self.agent.plan_text = stored["planText"].as_str().unwrap_or_default().to_owned();
+        self.agent.plan_name = stored["planName"].as_str().unwrap_or_default().to_owned();
+        self.agent.plan_title = stored["planTitle"].as_str().unwrap_or_default().to_owned();
+        self.agent.plans.borrow_mut().seed(stored.get("plans"));
         self.agent.usage = UsageLog::from_json(stored.get("usage"));
         self.agent
             .adopt_subagents(subagents_from_json(stored.get("subagents")));
@@ -2499,53 +2630,7 @@ far as the task needs, then answer with what you would change, where, and why."
             self.chats = chats
                 .iter()
                 .enumerate()
-                .map(|(index, chat)| {
-                    let turns = chat["turns"]
-                        .as_array()
-                        .map(|turns| turns_from_json(turns))
-                        .unwrap_or_default();
-                    let stored_title = chat["title"].as_str().unwrap_or_default();
-                    let digest = is_digest(stored_title, &turns);
-                    let title = if digest {
-                        stored_title.to_owned()
-                    } else {
-                        prompt_title(&turns).unwrap_or_else(|| DEFAULT_CHAT_TITLE.to_owned())
-                    };
-                    let title_prompt = (!digest)
-                        .then(|| first_prompt(&turns).map(str::to_owned))
-                        .flatten();
-                    let mut agent = Agent::new();
-                    agent.cwd = chat["cwd"].as_str().unwrap_or("/").to_owned();
-                    agent.turns = turns;
-                    agent.history = chat["history"]
-                        .as_array()
-                        .map(|history| history_from_json(history))
-                        .unwrap_or_default();
-                    agent.compacted = match &chat["compacted"] {
-                        Value::Array(sections) => sections
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect(),
-                        Value::String(section) => vec![section.clone()],
-                        _ => Vec::new(),
-                    };
-                    agent.loaded = Loaded::from_json(chat.get("loaded"));
-                    agent.plan = chat["planMode"].as_bool().unwrap_or(false);
-                    agent.usage = UsageLog::from_json(chat.get("usage"));
-                    agent.adopt_subagents(subagents_from_json(chat.get("subagents")));
-                    StoredChat {
-                        title,
-                        // A file written before chats carried their start keeps the order
-                        // it stored them in; 0 stays free for "not stamped yet".
-                        created: chat["created"].as_u64().unwrap_or(index as u64 + 1),
-                        title_prompt,
-                        model: chat["model"].as_str().unwrap_or_default().to_owned(),
-                        provider: chat["provider"].as_str().unwrap_or_default().to_owned(),
-                        agent,
-                        ..StoredChat::default()
-                    }
-                })
+                .map(|(index, chat)| stored_chat_from_json(chat, index as u64 + 1))
                 .collect();
         }
     }
@@ -2680,6 +2765,7 @@ this chat."
     /// limit makes compaction unavoidable.
     fn compact_if_needed(&mut self, settings: &serde_json::Map<String, Value>, host: &str) {
         if self.summary.is_some()
+            || self.agent.plan
             || self.agent.blocked()
             || self.editing.is_some()
             || !self.queued.is_empty()
@@ -2715,6 +2801,10 @@ this chat."
     /// the only path, and it says so when there is nothing to fold.
     fn compact_now(&mut self, settings: &serde_json::Map<String, Value>, host: &str) {
         if self.summary.is_some() || self.editing.is_some() {
+            return;
+        }
+        if self.agent.plan {
+            self.report_error(COMPACT_PLAN_MODE);
             return;
         }
         if self.agent.blocked() || self.agent.needs_reply {
@@ -2783,6 +2873,9 @@ summary."
                 }
                 _ => self.report_error("The provider returned an empty summary."),
             },
+            Ok(_) if mode == SummaryMode::Compact && self.agent.plan => {
+                self.report_error(COMPACT_PLAN_MODE);
+            }
             Ok(summary) => {
                 if mode == SummaryMode::Compact {
                     self.compact_failed = false;
@@ -4151,6 +4244,121 @@ struct ChatSummary<'a> {
     subagents: &'a [Subagent],
     /// Whether anything was spent on it, which is what the numbers card needs.
     spent: bool,
+}
+
+/// A filed chat as stored in the conversation document and shared with other panels.
+fn stored_chat_json(chat: &StoredChat) -> Value {
+    json!({
+        "title": chat.title,
+        "created": chat.created,
+        "cwd": chat.agent.cwd,
+        "model": chat.model,
+        "provider": chat.provider,
+        "turns": turns_to_json(&chat.agent.turns),
+        "history": history_to_json(&chat.agent.history),
+        "subagents": subagents_to_json(&chat.agent.subagents),
+        "compacted": chat.agent.compacted,
+        "loaded": chat.agent.loaded.to_json(),
+        "planMode": chat.agent.plan,
+        "planText": chat.agent.plan_text,
+        "planName": chat.agent.plan_name,
+        "planTitle": chat.agent.plan_title,
+        "usage": chat.agent.usage.to_json()
+    })
+}
+
+/// Read a filed chat back from the conversation document or the shared store.
+fn stored_chat_from_json(chat: &Value, fallback_created: u64) -> StoredChat {
+    let turns = chat["turns"]
+        .as_array()
+        .map(|turns| turns_from_json(turns))
+        .unwrap_or_default();
+    let stored_title = chat["title"].as_str().unwrap_or_default();
+    let digest = is_digest(stored_title, &turns);
+    let title = if digest {
+        stored_title.to_owned()
+    } else {
+        prompt_title(&turns).unwrap_or_else(|| DEFAULT_CHAT_TITLE.to_owned())
+    };
+    let title_prompt = (!digest)
+        .then(|| first_prompt(&turns).map(str::to_owned))
+        .flatten();
+    let mut agent = Agent::new();
+    agent.cwd = chat["cwd"].as_str().unwrap_or("/").to_owned();
+    agent.turns = turns;
+    agent.history = chat["history"]
+        .as_array()
+        .map(|history| history_from_json(history))
+        .unwrap_or_default();
+    agent.compacted = match &chat["compacted"] {
+        Value::Array(sections) => sections
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Value::String(section) => vec![section.clone()],
+        _ => Vec::new(),
+    };
+    agent.loaded = Loaded::from_json(chat.get("loaded"));
+    agent.plan = chat["planMode"].as_bool().unwrap_or(false);
+    agent.plan_text = chat["planText"].as_str().unwrap_or_default().to_owned();
+    agent.plan_name = chat["planName"].as_str().unwrap_or_default().to_owned();
+    agent.plan_title = chat["planTitle"].as_str().unwrap_or_default().to_owned();
+    agent.usage = UsageLog::from_json(chat.get("usage"));
+    agent.adopt_subagents(subagents_from_json(chat.get("subagents")));
+    StoredChat {
+        title,
+        // A file written before chats carried their start keeps the order it stored them in;
+        // 0 stays free for "not stamped yet".
+        created: chat["created"].as_u64().unwrap_or(fallback_created),
+        title_prompt,
+        model: chat["model"].as_str().unwrap_or_default().to_owned(),
+        provider: chat["provider"].as_str().unwrap_or_default().to_owned(),
+        agent,
+        ..StoredChat::default()
+    }
+}
+
+/// A fingerprint of a chat's persisted contents, for sharing and change detection.
+fn chat_fields_stamp(title: &str, created: u64, model: &str, provider: &str, agent: &Agent) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    title.hash(&mut hasher);
+    created.hash(&mut hasher);
+    model.hash(&mut hasher);
+    provider.hash(&mut hasher);
+    agent.cwd.hash(&mut hasher);
+    agent.plan.hash(&mut hasher);
+    agent.plan_text.hash(&mut hasher);
+    agent.plan_name.hash(&mut hasher);
+    agent.plan_title.hash(&mut hasher);
+    agent.turns.len().hash(&mut hasher);
+    agent.turns.last().map(turn_stamp).hash(&mut hasher);
+    agent.history.len().hash(&mut hasher);
+    agent.compacted.len().hash(&mut hasher);
+    agent.usage.calls.len().hash(&mut hasher);
+    agent.subagents.len().hash(&mut hasher);
+    for sub in &agent.subagents {
+        sub.agent.turns.len().hash(&mut hasher);
+        sub.agent.turns.last().map(turn_stamp).hash(&mut hasher);
+        sub.agent.usage.calls.len().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn stored_chat_stamp(chat: &StoredChat) -> u64 {
+    chat_fields_stamp(
+        &chat.title,
+        chat.created,
+        &chat.model,
+        &chat.provider,
+        &chat.agent,
+    )
+}
+
+fn chat_needs_stream_throttle(chat: &StoredChat) -> bool {
+    matches!(chat.agent.phase, Some(Phase::Streaming { .. }))
+        || chat.agent.subagents_running() > 0
 }
 
 impl StoredChat {
@@ -6239,12 +6447,26 @@ script normally stops after {} seconds of JavaScript.",
         self.window_focused = focused;
     }
 
+    /// Point this chat at the plan store shared by the host's panels.
+    fn adopt_plan_store(&mut self, context: &PluginContext<'_>) {
+        if let Some(shared) = context.shared_chats.as_ref() {
+            let plans = shared.borrow().plans.clone();
+            self.agent.plans = plans;
+        }
+    }
+
     /// Advance the active chat and filed chats, including when the pane is hidden.
     fn tick(&mut self, context: &mut PluginContext<'_>) {
         // Taken out so the borrow of one field does not block the rest.
         let mut session = context.session.take();
         self.sync_providers(context.settings, context.secrets);
+        self.adopt_plan_store(context);
+        let first_load = !self.loaded;
         self.load(context.settings);
+        if first_load {
+            self.adopt_shared_chats(context);
+        }
+        self.pull_shared_chats(context);
         // A sub-agent that went away with its chat takes its view with it.
         if let ChatView::Subagent(index) = self.view
             && index >= self.agent.subagents.len()
@@ -6293,6 +6515,7 @@ script normally stops after {} seconds of JavaScript.",
         context: &PluginContext<'_>,
         host_session: &mut Option<&mut dyn SessionAccess>,
     ) {
+        self.adopt_plan_store(context);
         self.agent.now_ms = wassh_core::time::now_ms();
         self.agent.set_remote(context.remote.clone());
         if matches!(self.terminal, ChatConnection::Unopened)
@@ -6748,8 +6971,16 @@ tools.",
     /// changed, and at a walking pace while a reply is still arriving. The map and the system
     /// facts are written by their own revision, which is cheap to check.
     fn save_state(&mut self, context: &mut PluginContext<'_>) {
-        if self.conversation_due() {
+        let due = self.conversation_due();
+        if let Some(shared) = context.shared_chats.as_ref() {
+            let mut shared = shared.borrow_mut();
+            self.publish_shared_chats(&mut shared, due);
+        }
+        if due {
             self.write_conversation(context);
+            if context.shared_chats.is_some() {
+                self.conversation_saved = Some(self.conversation_stamp());
+            }
         }
         if self.agent.map.revision != self.map_saved {
             self.map_saved = self.agent.map.revision;
@@ -6802,37 +7033,55 @@ tools.",
     /// The chats that were set aside rarely change, so their JSON is kept between saves: a
     /// reply arriving only costs the live conversation.
     fn write_conversation(&mut self, context: &mut PluginContext<'_>) {
+        let shared_chats = context.shared_chats.clone();
         let chats_stamp = self.chats_stamp();
-        let chats = match self.chats_json.take() {
-            Some((stamp, value)) if stamp == chats_stamp => value,
-            _ => Value::Array(
-                self.chats
-                    .iter()
-                    .map(|chat| {
-                        json!({
-                            "title": chat.title,
-                            "created": chat.created,
-                            "cwd": chat.agent.cwd,
-                            "model": chat.model,
-                            "provider": chat.provider,
-                            "turns": turns_to_json(&chat.agent.turns),
-                            "history": history_to_json(&chat.agent.history),
-                            "subagents": subagents_to_json(&chat.agent.subagents),
-                            "compacted": chat.agent.compacted,
-                            "loaded": chat.agent.loaded.to_json(),
-                            "planMode": chat.agent.plan,
-                            "usage": chat.agent.usage.to_json()
-                        })
-                    })
-                    .collect(),
-            ),
+        let chats = if let Some(shared) = shared_chats.as_ref() {
+            let mut chats = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            let active = (!self.agent.turns.is_empty()).then_some(self.created);
+            for chat in &self.chats {
+                if Some(chat.created) == active {
+                    continue;
+                }
+                seen.insert(chat.created);
+                chats.push(stored_chat_json(chat));
+            }
+            let shared = shared.borrow();
+            for (id, record) in &shared.records {
+                if Some(*id) == active || seen.contains(id) {
+                    continue;
+                }
+                chats.push(record.chat.clone());
+            }
+            Value::Array(chats)
+        } else {
+            match self.chats_json.take() {
+                Some((stamp, value)) if stamp == chats_stamp => value,
+                _ => Value::Array(self.chats.iter().map(stored_chat_json).collect()),
+            }
         };
-        let conversation = json!({
-            "version": DATA_VERSION,
+        let plans = self.agent.plans.borrow().to_json();
+        let mut conversation = self.live_chat_json();
+        if let Some(map) = conversation.as_object_mut() {
+            map.insert("version".to_owned(), json!(DATA_VERSION));
+            map.insert("chats".to_owned(), chats.clone());
+            map.insert("plans".to_owned(), plans);
+        }
+        // Kept for the next save; the clone above shares nothing with it, so the value in the
+        // pane's data can be replaced without touching this copy.
+        if shared_chats.is_none() {
+            self.chats_json = Some((chats_stamp, chats));
+        }
+        context.set_value(CONVERSATION_KEY, conversation);
+    }
+
+    /// The live chat as a single chat record.
+    fn live_chat_json(&self) -> Value {
+        json!({
             "title": self.title(),
             "created": self.created,
             "model": self.model,
-            "provider": self.active().map(|provider| provider.id.clone()),
+            "provider": self.provider_id(),
             "cwd": self.agent.cwd,
             "turns": turns_to_json(&self.agent.turns),
             "history": history_to_json(&self.agent.history),
@@ -6840,13 +7089,147 @@ tools.",
             "compacted": self.agent.compacted,
             "loaded": self.agent.loaded.to_json(),
             "planMode": self.agent.plan,
-            "usage": self.agent.usage.to_json(),
-            "chats": chats.clone()
-        });
-        // Kept for the next save; the clone above shares nothing with it, so the value in the
-        // pane's data can be replaced without touching this copy.
-        self.chats_json = Some((chats_stamp, chats));
-        context.set_value(CONVERSATION_KEY, conversation);
+            "planText": self.agent.plan_text,
+            "planName": self.agent.plan_name,
+            "planTitle": self.agent.plan_title,
+            "usage": self.agent.usage.to_json()
+        })
+    }
+
+    fn provider_id(&self) -> String {
+        self.active()
+            .map(|provider| provider.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn live_chat_stamp(&self) -> u64 {
+        chat_fields_stamp(
+            &self.title(),
+            self.created,
+            &self.model,
+            &self.provider_id(),
+            &self.agent,
+        )
+    }
+
+    /// Take the shared chat list into this panel when it first loads.
+    fn adopt_shared_chats(&mut self, context: &PluginContext<'_>) {
+        let Some(shared) = context.shared_chats.as_ref() else {
+            return;
+        };
+        let mut shared = shared.borrow_mut();
+        shared.ensure_seeded(context.settings.get(CONVERSATION_KEY));
+        let active = (!self.agent.turns.is_empty()).then_some(self.created);
+        if let Some(id) = active
+            && let Some(record) = shared.record(id)
+        {
+            let chat = stored_chat_from_json(&record.chat, id);
+            let stamp = stored_chat_stamp(&chat);
+            self.activate_chat(chat);
+            self.shared_stamps.insert(self.created, stamp);
+        }
+        self.chats = shared
+            .records
+            .iter()
+            .filter(|(id, _)| active != Some(**id))
+            .map(|(id, record)| stored_chat_from_json(&record.chat, *id))
+            .collect();
+        self.shared_revs.clear();
+        for (id, record) in &shared.records {
+            self.shared_revs.insert(*id, record.rev);
+        }
+        for chat in &self.chats {
+            self.shared_stamps
+                .insert(chat.created, stored_chat_stamp(chat));
+        }
+        self.shared_revision = shared.next_rev;
+    }
+
+    /// Pull chats another panel published, and removals it made, into this panel's list.
+    fn pull_shared_chats(&mut self, context: &PluginContext<'_>) {
+        let Some(shared) = context.shared_chats.as_ref() else {
+            return;
+        };
+        let mut shared = shared.borrow_mut();
+        for id in std::mem::take(&mut self.shared_removals) {
+            let rev = shared.remove(id);
+            self.shared_revs.insert(id, rev);
+            self.shared_stamps.remove(&id);
+        }
+        for (&id, &rev) in &shared.removed {
+            if self.shared_revs.get(&id).is_some_and(|seen| *seen >= rev) {
+                continue;
+            }
+            if !self.agent.turns.is_empty() && id == self.created {
+                self.shared_revs.insert(id, rev);
+                continue;
+            }
+            self.chats.retain(|chat| chat.created != id);
+            self.shared_stamps.remove(&id);
+            self.shared_revs.insert(id, rev);
+        }
+        let active = (!self.agent.turns.is_empty()).then_some(self.created);
+        for (&id, record) in &shared.records {
+            if self.shared_revs.get(&id).is_some_and(|seen| *seen >= record.rev) {
+                continue;
+            }
+            self.shared_revs.insert(id, record.rev);
+            if Some(id) == active {
+                continue;
+            }
+            if self
+                .chats
+                .iter()
+                .any(|chat| chat.created == id && chat.in_flight())
+            {
+                continue;
+            }
+            let chat = stored_chat_from_json(&record.chat, id);
+            let stamp = stored_chat_stamp(&chat);
+            if let Some(slot) = self.chats.iter_mut().find(|chat| chat.created == id) {
+                *slot = chat;
+            } else {
+                self.chats.push(chat);
+            }
+            self.shared_stamps.insert(id, stamp);
+        }
+        self.shared_revision = shared.next_rev;
+    }
+
+    /// Publish this panel's active and filed chats to the shared store.
+    fn publish_shared_chats(&mut self, shared: &mut SharedChats, due: bool) {
+        for id in std::mem::take(&mut self.shared_removals) {
+            let rev = shared.remove(id);
+            self.shared_revs.insert(id, rev);
+            self.shared_stamps.remove(&id);
+        }
+        if let Some(id) = (!self.agent.turns.is_empty()).then_some(self.created) {
+            let stamp = self.live_chat_stamp();
+            let unseen = !self.shared_stamps.contains_key(&id);
+            if (due || unseen) && self.shared_stamps.get(&id) != Some(&stamp) {
+                let rev = shared.upsert(id, self.live_chat_json());
+                self.shared_stamps.insert(id, stamp);
+                self.shared_revs.insert(id, rev);
+            }
+        }
+        let active = (!self.agent.turns.is_empty()).then_some(self.created);
+        for chat in &self.chats {
+            if Some(chat.created) == active {
+                continue;
+            }
+            let stamp = stored_chat_stamp(chat);
+            let unseen = !self.shared_stamps.contains_key(&chat.created);
+            if self.shared_stamps.get(&chat.created) == Some(&stamp) {
+                continue;
+            }
+            if !due && !unseen && chat_needs_stream_throttle(chat) {
+                continue;
+            }
+            let rev = shared.upsert(chat.created, stored_chat_json(chat));
+            self.shared_stamps.insert(chat.created, stamp);
+            self.shared_revs.insert(chat.created, rev);
+        }
+        self.shared_revision = shared.next_rev;
     }
 
     /// A number that changes when any chat set aside changes.
@@ -6860,6 +7243,9 @@ tools.",
             chat.provider.hash(&mut hasher);
             chat.agent.cwd.hash(&mut hasher);
             chat.agent.plan.hash(&mut hasher);
+            chat.agent.plan_text.hash(&mut hasher);
+            chat.agent.plan_name.hash(&mut hasher);
+            chat.agent.plan_title.hash(&mut hasher);
             chat.agent.turns.len().hash(&mut hasher);
             chat.agent.turns.last().map(turn_stamp).hash(&mut hasher);
             chat.agent.history.len().hash(&mut hasher);
@@ -6883,10 +7269,14 @@ tools.",
     fn conversation_stamp(&self) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.title().hash(&mut hasher);
         self.model.hash(&mut hasher);
         self.active().map(|provider| provider.id.as_str()).hash(&mut hasher);
         self.agent.cwd.hash(&mut hasher);
         self.agent.plan.hash(&mut hasher);
+        self.agent.plan_text.hash(&mut hasher);
+        self.agent.plan_name.hash(&mut hasher);
+        self.agent.plan_title.hash(&mut hasher);
         self.agent.compacted.len().hash(&mut hasher);
         self.agent.history.len().hash(&mut hasher);
         self.agent.turns.len().hash(&mut hasher);
@@ -6901,6 +7291,8 @@ tools.",
             }
         }
         self.chats_stamp().hash(&mut hasher);
+        self.shared_revision.hash(&mut hasher);
+        self.agent.plans.borrow().revision().hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -7451,7 +7843,8 @@ impl Plugin for AiAgent {
                             .enabled(
                                 self.summary.is_none()
                                     && self.editing.is_none()
-                                    && !self.agent.turns.is_empty(),
+                                    && !self.agent.turns.is_empty()
+                                    && !plan_mode,
                             );
                         let controls = mode_size.x + compact_button.size(ui).x + FOOTER_GAP;
                         let room = (ui.available_width() - action.size(ui).x - FOOTER_GAP * 2.0)
@@ -7465,9 +7858,14 @@ impl Plugin for AiAgent {
                             let mut chosen = usize::from(plan_mode);
                             segmented(ui, palette, &mode_options, &mut chosen).on_hover_text(hint);
                             plan_mode = chosen == 1;
+                            let compact_hint = if plan_mode {
+                                COMPACT_PLAN_HINT
+                            } else {
+                                COMPACT_HINT
+                            };
                             compact_clicked = compact_button
                                 .show(ui, palette)
-                                .on_hover_text(COMPACT_HINT)
+                                .on_hover_text(compact_hint)
                                 .clicked();
                         }
                         if self.providers.is_empty() {
@@ -7857,6 +8255,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: remote.clone(),
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             let shapes = std::mem::take(&mut output.shapes);
@@ -7946,6 +8345,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         };
         let mut output = ctx.run_ui(input, |ui| plugin.show(ui, &mut context));
         let commands = std::mem::take(&mut output.platform_output.commands);
@@ -8804,36 +9204,47 @@ mod tests {
     #[test]
     fn a_warm_provider_cache_defers_compaction_until_the_hard_limit() {
         let mut plugin = AiAgent::default();
-        plugin.agent.prompt_chars = CHARS_PER_TOKEN * 1_000;
-        // 20k window, 4k output reserve: hard limit 15,904 tokens; pressure starts at 14,000.
-        plugin.agent.push_user(&"x".repeat(CHARS_PER_TOKEN * 13_500), UserMeta::default());
+        plugin.agent.prompt_chars = CHARS_PER_TOKEN * 5_000;
+        // 100k window, 4k output reserve: hard limit 95,904 tokens; pressure starts at 90,000.
+        plugin.agent.history.push(ApiMessage::User {
+            content: "x".repeat(CHARS_PER_TOKEN * 69_000),
+            images: Vec::new(),
+        });
         assert!(
-            plugin.compaction_due(20_000),
+            !plugin.compaction_due(100_000),
+            "74% of the window still leaves headroom"
+        );
+        plugin.agent.history.push(ApiMessage::User {
+            content: "y".repeat(CHARS_PER_TOKEN * 17_000),
+            images: Vec::new(),
+        });
+        assert!(
+            plugin.compaction_due(100_000),
             "without cache evidence, pressure compacts"
         );
 
         let call = |cached| super::super::agent::CallUsage {
-            input: 15_000,
+            input: 20_000,
             cached,
             ..Default::default()
         };
         plugin.agent.usage.push(call(12_000));
         assert!(
-            !plugin.compaction_due(20_000),
+            !plugin.compaction_due(100_000),
             "a warm cache defers compaction"
         );
         plugin.agent.usage.push(call(1_000));
         assert!(
-            plugin.compaction_due(20_000),
+            plugin.compaction_due(100_000),
             "a cold cache compacts at the pressure threshold"
         );
         plugin.agent.usage.push(call(12_000));
         plugin.agent.history.push(ApiMessage::User {
-            content: "y".repeat(CHARS_PER_TOKEN * 3_000),
+            content: "z".repeat(CHARS_PER_TOKEN * 16_000),
             images: Vec::new(),
         });
         assert!(
-            plugin.compaction_due(20_000),
+            plugin.compaction_due(100_000),
             "the hard limit compacts even with a warm cache"
         );
     }
@@ -8850,10 +9261,10 @@ mod tests {
             embedding_model: None,
         });
         plugin.model = "test-model".to_owned();
-        plugin.agent.prompt_chars = CHARS_PER_TOKEN * 1_000;
+        plugin.agent.prompt_chars = CHARS_PER_TOKEN * 5_000;
         plugin
             .agent
-            .push_user(&"x".repeat(CHARS_PER_TOKEN * 13_500), UserMeta::default());
+            .push_user(&"x".repeat(CHARS_PER_TOKEN * 86_000), UserMeta::default());
         for step in 0..4 {
             plugin.agent.history.push(ApiMessage::Assistant {
                 content: String::new(),
@@ -8873,13 +9284,84 @@ mod tests {
         let mut settings = serde_json::Map::new();
         settings.insert(
             SETTING_MODEL_CONTEXTS.to_owned(),
-            json!([{ "model": "test-model", "tokens": 20_000 }]),
+            json!([{ "model": "test-model", "tokens": 100_000 }]),
         );
 
         plugin.compact_if_needed(&settings, "dev");
         assert!(plugin.summary.is_some(), "the owed round was not compacted");
         assert!(plugin.compact_auto);
         assert!(plugin.agent.needs_reply, "the owed reply is preserved");
+    }
+
+    #[test]
+    fn the_saved_plan_survives_a_reload() {
+        const PLAN: &str = "- change the socket path";
+        const NAME: &str = "change-socket";
+        const TITLE: &str = "Change socket";
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            CONVERSATION_KEY.to_owned(),
+            json!({
+                "title": "Planned work",
+                "created": 7,
+                "planMode": true,
+                "planText": PLAN,
+                "planName": NAME,
+                "planTitle": TITLE,
+                "plans": [{ "name": NAME, "title": TITLE, "content": PLAN, "created": 7 }],
+                "turns": [],
+                "history": []
+            }),
+        );
+        let mut plugin = AiAgent::default();
+        let mut context = undrawn(&mut settings, SessionStatus::Connected);
+        plugin.poll(&mut context);
+        assert_eq!(plugin.agent.plan_text, PLAN);
+        assert_eq!(plugin.agent.plan_name, NAME);
+        assert_eq!(plugin.agent.plan_title, TITLE);
+        let plan = plugin.agent.plans.borrow().get(NAME).cloned().expect("saved plan");
+        assert_eq!(plan.title, TITLE);
+        assert_eq!(settings[CONVERSATION_KEY]["planText"], json!(PLAN));
+        assert_eq!(settings[CONVERSATION_KEY]["plans"][0]["name"], json!(NAME));
+    }
+
+    #[test]
+    fn the_saved_plan_stays_in_the_prompt() {
+        let mut agent = Agent::new();
+        agent.plan = true;
+        agent.plan_text = "- read the daemon\n- change the socket path".to_owned();
+        agent.plan_name = "fix-daemon".to_owned();
+        agent.plan_title = "Fix daemon".to_owned();
+        let prompt = AiAgent::prompt_text(
+            &agent,
+            &serde_json::Map::new(),
+            "dev",
+            "a test shell",
+        );
+        assert!(prompt.contains("save_plan"), "{prompt}");
+        assert!(prompt.contains("list_plans"), "{prompt}");
+        assert!(prompt.contains("Saved plan \"Fix daemon\" (fix-daemon):"), "{prompt}");
+        assert!(prompt.contains("change the socket path"), "{prompt}");
+    }
+
+    #[test]
+    fn plan_mode_does_not_compact() {
+        let (base_url, _requests) = provider("", "{\"data\":[]}");
+        let (settings, mut plugin) = chat_over_its_window(&base_url, true);
+        plugin.agent.plan = true;
+        plugin.compact_if_needed(&settings, "dev");
+        assert!(
+            plugin.summary.is_none(),
+            "automatic compaction ran in Plan mode"
+        );
+        assert!(!plugin.compact_auto);
+        assert!(!plugin.compact_failed);
+        plugin.compact_now(&settings, "dev");
+        assert!(
+            plugin.summary.is_none(),
+            "manual compaction ran in Plan mode"
+        );
+        assert_eq!(plugin.error.as_deref(), Some(COMPACT_PLAN_MODE));
     }
 
     #[test]
@@ -9446,6 +9928,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         }
     }
 
@@ -9927,6 +10410,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         };
         let mut texts = Vec::new();
         let mut cards = Vec::new();
@@ -10167,6 +10651,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             title = None;
@@ -11030,6 +11515,7 @@ mod tests {
                 session: None, events: &[], pending_input: Vec::new(), repaint_after: None,
                 secrets: &EMPTY_SECRETS, secret_writes: Vec::new(), remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input.clone(), |ui| {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -11283,6 +11769,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input, |ui| plugin.show(ui, &mut context));
             let shapes = std::mem::take(&mut output.shapes);
@@ -14114,6 +14601,99 @@ mod tests {
         agent.cwd = "/srv".to_owned();
         assert!(agent.push_user("older question", UserMeta::default()));
         agent
+    }
+
+    #[test]
+    fn panels_on_one_host_share_chats_and_keep_their_own_open_chat() {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(SharedChats::default()));
+        let mut settings_a = serde_json::Map::new();
+        let mut settings_b = serde_json::Map::new();
+        let mut first = AiAgent::default();
+        first.created = 10;
+        first.agent.turns.push(Turn::User {
+            text: "first question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let mut context = undrawn(&mut settings_a, SessionStatus::Connected);
+        context.shared_chats = Some(std::rc::Rc::clone(&shared));
+        first.poll(&mut context);
+        assert!(
+            std::rc::Rc::ptr_eq(&first.agent.plans, &shared.borrow().plans),
+            "the panel did not take the host's plan store"
+        );
+        assert_eq!(
+            shared.borrow().records.len(),
+            1,
+            "the first panel did not publish its chat"
+        );
+
+        let mut second = AiAgent::default();
+        let mut context = undrawn(&mut settings_b, SessionStatus::Connected);
+        context.shared_chats = Some(std::rc::Rc::clone(&shared));
+        second.poll(&mut context);
+        assert_eq!(
+            second.chats.len(),
+            1,
+            "the other panel did not see the shared chat"
+        );
+        assert_eq!(second.chats[0].created, 10);
+
+        // Both panels can have different chats open: the second opens the filed chat
+        // while the first starts a new one.
+        second.open_chat(0);
+        assert_eq!(second.created, 10);
+        first.begin_new_chat();
+        first.created = 20;
+        first.agent.turns.push(Turn::User {
+            text: "second question".to_owned(),
+            meta: UserMeta::default(),
+        });
+        let mut context = undrawn(&mut settings_a, SessionStatus::Connected);
+        context.shared_chats = Some(std::rc::Rc::clone(&shared));
+        first.poll(&mut context);
+
+        let mut context = undrawn(&mut settings_b, SessionStatus::Connected);
+        context.shared_chats = Some(std::rc::Rc::clone(&shared));
+        second.poll(&mut context);
+        assert_eq!(first.created, 20, "the first panel kept its own open chat");
+        assert_eq!(second.created, 10, "the second panel kept its own open chat");
+        assert!(
+            shared.borrow().records.contains_key(&20),
+            "the new chat was not shared"
+        );
+        assert_eq!(
+            second.chats.iter().find(|chat| chat.created == 20).map(|chat| chat.title.as_str()),
+            Some("second question"),
+            "the second panel did not list the first panel's new chat"
+        );
+        assert_eq!(
+            settings_b[CONVERSATION_KEY]["chats"][0]["created"],
+            json!(20),
+            "the second panel did not save the first panel's chat"
+        );
+        assert_eq!(
+            settings_a[CONVERSATION_KEY]["chats"][0]["created"],
+            json!(10),
+            "the first panel did not save the chat the second panel opened"
+        );
+
+        // Renaming a chat in one panel reaches the other panel's list.
+        second.generated_title = Some("Renamed".to_owned());
+        let mut context = undrawn(&mut settings_b, SessionStatus::Connected);
+        context.shared_chats = Some(std::rc::Rc::clone(&shared));
+        second.poll(&mut context);
+        let mut context = undrawn(&mut settings_a, SessionStatus::Connected);
+        context.shared_chats = Some(std::rc::Rc::clone(&shared));
+        first.poll(&mut context);
+        assert_eq!(
+            first
+                .chats
+                .iter()
+                .find(|chat| chat.created == 10)
+                .map(|chat| chat.title.as_str()),
+            Some("Renamed"),
+            "the first panel did not see the rename"
+        );
     }
 
     #[test]

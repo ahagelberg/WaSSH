@@ -1776,6 +1776,7 @@ mod tests {
                     secret_writes: Vec::new(),
                     remote: None,
                     mounts: None,
+                    shared_chats: None,
                 };
                 logger.show(ui, &mut context);
             });

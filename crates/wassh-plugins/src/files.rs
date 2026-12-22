@@ -4528,6 +4528,7 @@ mod tests {
                         secret_writes: Vec::new(),
                         remote: None,
                         mounts: None,
+                        shared_chats: None,
                     };
                     plugin.show(ui, &mut context);
                 });
@@ -4594,6 +4595,7 @@ mod tests {
                         secret_writes: Vec::new(),
                         remote: None,
                         mounts: None,
+                        shared_chats: None,
                     };
                     plugin.show(ui, &mut context);
                 });
@@ -4720,6 +4722,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             let shapes = std::mem::take(&mut output.shapes);

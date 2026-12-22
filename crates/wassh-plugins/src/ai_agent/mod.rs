@@ -41,4 +41,4 @@ pub use settings_ui::{
     API_KEYS_KEY, PROVIDERS_KEY, ProviderEditor, is_provider_key_field, provider_ids,
     provider_secret_field,
 };
-pub use view::AiAgent;
+pub use view::{AiAgent, SharedChats};

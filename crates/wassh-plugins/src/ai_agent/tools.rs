@@ -36,6 +36,7 @@ use super::protocol::{
     TOOL_SPAWN_SUBAGENT,
     TOOL_SYSTEM_DISK, TOOL_SYSTEM_MEMORY, TOOL_SYSTEM_OVERVIEW, TOOL_SYSTEM_PROCESSES,
     TOOL_TERMINAL_KEYS, TOOL_TERMINAL_READ, TOOL_TERMINAL_WAIT, TOOL_TERMINAL_WRITE,
+    TOOL_LIST_PLANS, TOOL_READ_PLAN, TOOL_SAVE_PLAN,
     TOOL_WAIT_SUBAGENT, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_SEARCH_TOOLS,
 };
 
@@ -50,6 +51,8 @@ use crate::plugin::PluginTool;
 pub const MAX_FETCH_CHARS: usize = 32_000;
 /// Longest body a file read returns when the call does not say.
 pub const MAX_READ_CHARS_DEFAULT: usize = 16_000;
+/// Longest plan saved or read back by the plan tools.
+pub const MAX_PLAN_CHARS: usize = 32_000;
 /// Longest file a read tool returns.
 pub const MAX_FILE_READ_CHARS: usize = 256_000;
 /// Bytes a base64 read returns before it stops, so the encoded text stays inside a prompt.
@@ -155,6 +158,22 @@ command.",
         description: "List the saved hosts this conversation may reach, with each one's address \
 and why one cannot be opened. Commands and file tools take a host argument naming one of \
 them.",
+    },
+    ToolSpec {
+        name: TOOL_SAVE_PLAN,
+        description: "Save the chat's plan in this host's plan list, creating a new uniquely \
+named plan or updating the chat's current one. The title is taken from the plan's heading or \
+the conversation, and the plan stays in the prompt for later rounds so compaction does not lose \
+it.",
+    },
+    ToolSpec {
+        name: TOOL_READ_PLAN,
+        description: "Read a plan saved on this host by name, or the chat's current plan when no \
+name is given.",
+    },
+    ToolSpec {
+        name: TOOL_LIST_PLANS,
+        description: "List the plans saved on this host with their unique names and titles.",
     },
     ToolSpec {
         name: TOOL_RUN_COMMAND_BACKGROUND,
@@ -556,6 +575,19 @@ more needs approval)."),
             json!(["path"]),
         ),
         TOOL_HOSTS_LIST => (json!({}), json!([])),
+        TOOL_SAVE_PLAN => (
+            json!({
+                "content": string("The whole plan as Markdown. The first heading or line names it.")
+            }),
+            json!(["content"]),
+        ),
+        TOOL_READ_PLAN => (
+            json!({
+                "name": string("Plan name from list_plans; leave it out for this chat's current plan.")
+            }),
+            json!([]),
+        ),
+        TOOL_LIST_PLANS => (json!({}), json!([])),
         TOOL_RUN_COMMAND_BACKGROUND => (
             json!({ "command": string("The command line to start in the background.") }),
             json!(["command"]),
@@ -977,7 +1009,7 @@ pub fn available(
 /// `run_script` is offered because the calls a script makes are checked one by one: a script
 /// that writes is refused when it asks, not before it starts.
 pub fn plan_safe(name: &str) -> bool {
-    is_read_only(name) || name == TOOL_RUN_SCRIPT
+    is_read_only(name) || matches!(name, TOOL_RUN_SCRIPT | TOOL_SAVE_PLAN)
 }
 
 /// The script API, one line per tool a script may call.
@@ -1322,6 +1354,8 @@ pub fn is_read_only(name: &str) -> bool {
             | TOOL_SYSTEM_MEMORY
             | TOOL_ASK_USER
             | TOOL_SEARCH_TOOLS
+            | TOOL_READ_PLAN
+            | TOOL_LIST_PLANS
             | TOOL_CHANGE_DIR
             | TOOL_HOSTS_LIST
             | TOOL_SPAWN_SUBAGENT
@@ -2703,6 +2737,9 @@ mod tests {
                 TOOL_SPAWN_SUBAGENT,
                 TOOL_WAIT_SUBAGENT,
                 TOOL_CURRENT_TIME,
+                TOOL_SAVE_PLAN,
+                TOOL_READ_PLAN,
+                TOOL_LIST_PLANS,
             ]
         );
         // Everything else is one catalogue line, so it is still callable from a script.

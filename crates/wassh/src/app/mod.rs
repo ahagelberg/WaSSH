@@ -42,8 +42,8 @@ use self::dialogs::{
 };
 use self::quick_connect::{QuickAction, QuickForm, quick_connect};
 use self::session::{
-    PaneSet, PaneSetWeak, PluginValues, Secrets, SessionEntry, SshOpen, jump_chain,
-    login_required, open_host_sessions, resolve_auth,
+    PluginValues, Secrets, SessionEntry, SshOpen, jump_chain, login_required,
+    open_host_sessions, resolve_auth,
 };
 
 /// How long the window must stay put before its geometry is written to `settings.json`.
@@ -180,11 +180,14 @@ pub struct Shell {
     palette: Palette,
     sessions: Vec<SessionEntry>,
     active: Option<usize>,
-    /// The panes of each host, shared by the tabs on it.
+    /// The AI chats of each host, shared by the tabs on it.
     ///
-    /// Plugin data is filed per host and a pane saves its whole document, so a tab with a
-    /// set of its own would write the chats of the host's other tabs away.
-    host_panes: std::collections::BTreeMap<String, PaneSetWeak>,
+    /// Panels are per tab, so two tabs can have different chats open, while the chats
+    /// themselves belong to the host.
+    host_chats: std::collections::BTreeMap<
+        String,
+        std::rc::Weak<std::cell::RefCell<wassh_plugins::ai_agent::SharedChats>>,
+    >,
     sidebar: wassh_ui::SidebarState,
     tabs: wassh_ui::TabBarState,
     menu: MenuState,
@@ -627,7 +630,7 @@ impl Shell {
             palette,
             sessions: Vec::new(),
             active: None,
-            host_panes: std::collections::BTreeMap::new(),
+            host_chats: std::collections::BTreeMap::new(),
             sidebar,
             tabs: wassh_ui::TabBarState::new(),
             menu: MenuState::new(),
@@ -1059,7 +1062,7 @@ impl Shell {
     }
 
     fn push_session(&mut self, mut entry: SessionEntry) {
-        self.share_host_panes(&mut entry);
+        self.share_host_chats(&mut entry);
         self.sessions.push(entry);
         self.active = Some(self.sessions.len() - 1);
         self.zoom = 0.0;
@@ -1073,7 +1076,7 @@ impl Shell {
         mut entry: SessionEntry,
         layout: Option<wassh_core::TabPluginLayout>,
     ) {
-        self.share_host_panes(&mut entry);
+        self.share_host_chats(&mut entry);
         self.sessions.push(entry);
         if let (Some(session), Some(layout)) = (self.sessions.last_mut(), layout) {
             session.restore_layout(layout);
@@ -1081,23 +1084,20 @@ impl Shell {
         self.active = Some(self.sessions.len() - 1);
     }
 
-    /// Hand `entry` the panes the tabs already on its host use, or a new set for it.
-    ///
-    /// Two tabs on one host write the same plugin document, so they have to be one set of
-    /// panes: a set each would save its chats over the other's.
-    fn share_host_panes(&mut self, entry: &mut SessionEntry) {
+    /// Hand `entry` the chats the tabs already on its host share, or a new store for it.
+    fn share_host_chats(&mut self, entry: &mut SessionEntry) {
         let scope = entry.plugin_scope();
-        let panes = match self.host_panes.get(&scope).and_then(PaneSetWeak::upgrade) {
-            Some(panes) => panes,
+        let chats = match self.host_chats.get(&scope).and_then(std::rc::Weak::upgrade) {
+            Some(chats) => chats,
             None => {
                 // A host the last tab has left is forgotten, so reopening it starts clean.
-                self.host_panes.retain(|_, weak| weak.strong_count() > 0);
-                let panes: PaneSet = Rc::new(RefCell::new(Vec::new()));
-                self.host_panes.insert(scope, Rc::downgrade(&panes));
-                panes
+                self.host_chats.retain(|_, weak| weak.strong_count() > 0);
+                let chats = Rc::new(RefCell::new(wassh_plugins::ai_agent::SharedChats::default()));
+                self.host_chats.insert(scope, Rc::downgrade(&chats));
+                chats
             }
         };
-        entry.share_panes(panes);
+        entry.share_chats(chats);
     }
 
     fn close(&mut self, index: usize) {
@@ -2142,19 +2142,10 @@ impl Shell {
         let term_type = self.settings.term_type.clone();
         let mut results = Vec::with_capacity(self.sessions.len());
         let mut changed = Vec::new();
-        // The tabs on one host share their panes, so one of them works them for all of them:
-        // polling each tab would run every pane once per tab and save the same document over
-        // and over.
-        let mut polled: Vec<String> = Vec::new();
         for (index, session) in self.sessions.iter_mut().enumerate() {
             results.push((index, session.pump(&term_type)));
-            let dirty = session.take_plugin_dirty();
-            if dirty || session.plugins_ticking() {
-                let scope = session.plugin_scope();
-                if !polled.contains(&scope) {
-                    polled.push(scope);
-                    changed.push(index);
-                }
+            if session.take_plugin_dirty() || session.plugins_ticking() {
+                changed.push(index);
             }
             // Collect any finished remote-file or monitoring requests.
             session.poll_files();
@@ -5472,7 +5463,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tabs_on_one_host_work_one_set_of_plugin_panes() {
+    fn the_tabs_on_one_host_share_chats_but_not_panels() {
         let mut shell = Shell::new_with(Some(scratch_config()), false);
         let entry = |shell: &Shell, id: &str, host: &str| {
             let mut entry = crate::app::session::SessionEntry::new_local(
@@ -5490,12 +5481,16 @@ mod tests {
         shell.push_session(entry(&shell, "tab-b", "h1"));
         shell.push_session(entry(&shell, "tab-c", "h2"));
         assert!(
-            shell.sessions[0].shares_panes_with(&shell.sessions[1]),
-            "two tabs on one host would each save the other's chats away"
+            shell.sessions[0].shares_chats_with(&shell.sessions[1]),
+            "two tabs on one host must see the same chats"
         );
         assert!(
-            !shell.sessions[0].shares_panes_with(&shell.sessions[2]),
-            "another host must keep its own panes"
+            !shell.sessions[0].shares_panes_with(&shell.sessions[1]),
+            "the panels themselves stay independent per tab"
+        );
+        assert!(
+            !shell.sessions[0].shares_chats_with(&shell.sessions[2]),
+            "another host must keep its own chats"
         );
     }
 

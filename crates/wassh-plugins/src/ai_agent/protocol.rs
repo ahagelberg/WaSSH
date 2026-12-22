@@ -181,6 +181,12 @@ pub const TOOL_SYSTEM_DISK: &str = "system_disk_usage";
 pub const TOOL_SYSTEM_MEMORY: &str = "system_memory_report";
 /// Tool: search the tools this host allows and load the few a task needs.
 pub const TOOL_SEARCH_TOOLS: &str = "search_tools";
+/// Tool: save the chat's plan in the host's plan list.
+pub const TOOL_SAVE_PLAN: &str = "save_plan";
+/// Tool: read a saved plan back.
+pub const TOOL_READ_PLAN: &str = "read_plan";
+/// Tool: list the plans saved on this host.
+pub const TOOL_LIST_PLANS: &str = "list_plans";
 
 /// Prefix that marks a rule list entry as a regular expression.
 pub const RULE_REGEX_PREFIX: &str = "regex:";

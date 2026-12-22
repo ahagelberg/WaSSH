@@ -4,6 +4,8 @@
 
 ### Added
 
+- Tabs on the same host keep independent AI panels: two tabs can have different chats open
+  while their chat list and the chats themselves stay shared.
 - Start multiple AI chats on the same host from one pane. Each chat uses its own terminal
   and keeps running when you switch chats; the chat list shows which runs need an answer.
   Separate terminals are available for local, Telnet, and SSH sessions that can authenticate
@@ -12,6 +14,9 @@
   mounts a host's folder at a directory you choose, instead of asking for WinFsp and a drive
   letter: the pane names the driver of the platform it is on, offers an install button only
   where this app can fetch the driver, and says which package to install otherwise.
+- Plan mode offers `save_plan`, `read_plan` and `list_plans`: plans are saved per host with a
+  unique generated name and a title taken from the plan's heading or conversation context, and
+  the current plan stays in the prompt so compaction cannot lose it.
 - The open chat's header counts its sub-agents and opens them: the **N sub-agents** line the chat
   card in the list shows is now in the chat itself, listing each sub-agent's card so one can be
   read without going back to the list.
@@ -20,12 +25,17 @@
 
 ### Fixed
 
+- AI agent compaction no longer runs while a chat is in Plan mode, so a plan in the
+  conversation is not folded away.
 - Host groups can be reordered by dragging their headers again, with a line marking where the
   group lands.
 - The agent no longer prompts itself to run a build, test or linter after changing files; tasks
   that have no such check finish without it.
 - Settings rows no longer widen the content column and push widgets past the right edge of the
   Options and Host settings windows.
+- DeepSeek's prompt-cache usage counts when the AI agent decides whether to compact, and chats
+  whose cache is not being reused wait until 90% of the model window before compacting instead
+  of 80%.
 - A long agent run no longer loses what it already read and loops over the same files. Old
   tool results stay in the provider history instead of being replaced with placeholders, so the
   prompt cache remains intact and the model keeps its findings. Automatic compaction now waits

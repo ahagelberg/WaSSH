@@ -3980,6 +3980,7 @@ Ubuntu 24.04.4 LTS\n6.8.0-124-generic\nx86_64\n192.168.42.7 172.17.0.1\n";
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         };
         view.persist(&mut context);
         // Written under the schema keys, so the value mirrors into the dialog.

@@ -57,16 +57,11 @@ pub(crate) struct PluginPane {
     app_writes: Vec<(String, serde_json::Value)>,
 }
 
-/// The panes of one host, shared by every tab on it.
+/// The panes of one tab.
 ///
-/// Plugin data is filed per host and a pane writes its whole document, so two tabs running
-/// their own instances would each write the other's chats away. The tabs on a host hold one
-/// set instead: one instance, one document, whichever tab is on screen.
+/// Each tab has its own panel instances; only the chats the AI panels show are shared
+/// between tabs on the same host.
 pub(crate) type PaneSet = Rc<RefCell<Vec<PluginPane>>>;
-
-/// A handle on a host's pane set, so the window can find the one a tab belongs to without
-/// keeping the panes alive after the last tab on the host is gone.
-pub(crate) type PaneSetWeak = std::rc::Weak<RefCell<Vec<PluginPane>>>;
 
 /// A pane's stored data, and which of it is not the pane's own.
 ///
@@ -409,9 +404,10 @@ pub struct SessionEntry {
     suppress_close: bool,
     /// Which plugin panes this tab shows, and where.
     pub layout: TabPluginLayout,
-    /// Live plugin instances, created on demand and kept for the host's lifetime: the tabs
-    /// on one host share them, so they write one plugin document rather than one each.
+    /// Live plugin instances, created on demand and kept for the tab's lifetime.
     panes: PaneSet,
+    /// Chats shared with the other tabs on the same host.
+    shared_chats: Rc<RefCell<wassh_plugins::ai_agent::SharedChats>>,
     /// Toasts the panes raised while they were drawn, waiting for the window to show them.
     plugin_toasts: Vec<(wassh_ui::widgets::ToastKind, String)>,
     /// Host-level plugin values this tab changed in Session settings.
@@ -582,6 +578,9 @@ impl SessionEntry {
             suppress_close: false,
             layout: TabPluginLayout::empty(),
             panes: Rc::new(RefCell::new(Vec::new())),
+            shared_chats: Rc::new(RefCell::new(
+                wassh_plugins::ai_agent::SharedChats::default(),
+            )),
             plugin_toasts: Vec::new(),
             plugin_overrides: wassh_core::PluginSettings::new(),
             plugin_secret_overrides: std::collections::BTreeMap::new(),
@@ -1581,12 +1580,15 @@ impl SessionEntry {
             .unwrap_or_else(|| format!("tab:{}", self.id))
     }
 
-    /// Work on the panes of `host` rather than a set of this tab's own.
-    ///
-    /// The window calls this as a tab is opened: a second tab on a host the user is already
-    /// on takes the same panes, so the two cannot write each other's chats away.
-    pub(crate) fn share_panes(&mut self, panes: PaneSet) {
-        self.panes = panes;
+    /// Share the AI chat store with the other tabs on this host.
+    pub(crate) fn share_chats(&mut self, chats: Rc<RefCell<wassh_plugins::ai_agent::SharedChats>>) {
+        self.shared_chats = chats;
+    }
+
+    /// Whether the two tabs share their AI chats.
+    #[cfg(test)]
+    pub(crate) fn shares_chats_with(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared_chats, &other.shared_chats)
     }
 
     /// Whether the two tabs work on the same pane set.
@@ -1773,6 +1775,7 @@ impl SessionEntry {
             remote.map(|remote| remote as Rc<RefCell<dyn wassh_plugins::RemoteHosts>>);
         let mounts: Option<Rc<RefCell<dyn wassh_plugins::RemoteMounts>>> =
             mounts.map(|mounts| mounts as Rc<RefCell<dyn wassh_plugins::RemoteMounts>>);
+        let shared_chats = Rc::clone(&self.shared_chats);
         let typed;
         let repaint_after;
         let wrote;
@@ -1792,6 +1795,7 @@ impl SessionEntry {
                 secret_writes: Vec::new(),
                 remote: remote.clone(),
                 mounts: mounts.clone(),
+                shared_chats: Some(Rc::clone(&shared_chats)),
             };
             let writes_before = wassh_plugins::plugin::value_writes();
             pane.plugin.show(ui, &mut context);
@@ -1897,6 +1901,7 @@ impl SessionEntry {
         let host_label = self.title.clone();
         let environment = self.connection.environment();
         let status = self.status;
+        let shared_chats = Rc::clone(&self.shared_chats);
         let mut after: Option<Duration> = None;
         for id in PluginId::ALL {
             if !enabled.iter().any(|name| name == id.as_str()) {
@@ -1929,6 +1934,7 @@ impl SessionEntry {
                 secret_writes: Vec::new(),
                 remote: remote.clone(),
                 mounts: mounts.clone(),
+                shared_chats: Some(Rc::clone(&shared_chats)),
             };
             let writes_before = wassh_plugins::plugin::value_writes();
             pane.plugin.poll(&mut context);
@@ -5442,29 +5448,30 @@ mod tests {
     }
 
     #[test]
-    fn tabs_on_one_host_work_one_pane_set() {
+    fn tabs_on_one_host_keep_independent_panes_and_share_chats() {
         let mut first = password_entry();
         first.host_id = Some("host-1".to_owned());
         let mut second = password_entry();
         second.host_id = Some("host-1".to_owned());
-        second.share_panes(Rc::clone(&first.panes));
-        assert!(first.shares_panes_with(&second));
-
-        // What one tab draws, the other sees, and the document is written once.
-        let slot = first.ensure_pane(PluginId::Scratchpad);
-        first.load_pane_data(slot, None, &PluginValues::default());
-        first.panes.borrow_mut()[slot]
+        second.share_chats(Rc::clone(&first.shared_chats));
+        assert!(first.shares_chats_with(&second));
+        assert!(
+            !first.shares_panes_with(&second),
+            "the panels themselves stay independent per tab"
+        );
+        let first_slot = first.ensure_pane(PluginId::Scratchpad);
+        let second_slot = second.ensure_pane(PluginId::Scratchpad);
+        first.load_pane_data(first_slot, None, &PluginValues::default());
+        second.load_pane_data(second_slot, None, &PluginValues::default());
+        first.panes.borrow_mut()[first_slot]
             .data
             .set(wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY, serde_json::json!("hi"));
-        assert_eq!(
-            second.panes.borrow()[slot].data.values[wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY],
-            serde_json::json!("hi"),
-            "the other tab on the host did not see the write"
-        );
-        assert_eq!(first.take_dirty_plugins().len(), 1);
         assert!(
-            second.take_dirty_plugins().is_empty(),
-            "the same document was reported twice"
+            !second.panes.borrow()[second_slot]
+                .data
+                .values
+                .contains_key(wassh_plugins::plugin::SCRATCHPAD_TEXT_KEY),
+            "the other tab's scratchpad panel was shared"
         );
     }
 

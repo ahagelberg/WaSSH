@@ -32,7 +32,8 @@ use super::protocol::{
     TOOL_SCRIPT_RESULT, TOOL_SPAWN_SUBAGENT,
     TOOL_SYSTEM_DISK, TOOL_SYSTEM_MEMORY, TOOL_SYSTEM_OVERVIEW, TOOL_SYSTEM_PROCESSES,
     TOOL_TERMINAL_KEYS, TOOL_TERMINAL_READ, TOOL_TERMINAL_WAIT, TOOL_TERMINAL_WRITE,
-    TOOL_WAIT_SUBAGENT, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_SEARCH_TOOLS,
+    TOOL_WAIT_SUBAGENT, TOOL_WEB_FETCH, TOOL_WEB_SEARCH, TOOL_SEARCH_TOOLS, TITLE_MAX_CHARS,
+    TOOL_LIST_PLANS, TOOL_READ_PLAN, TOOL_SAVE_PLAN,
 };
 use super::providers::{
     CompletionRequest, EmbedConfig, StreamEvent, complete, complete_blocking, embeddings,
@@ -1012,6 +1013,199 @@ pub struct CompactSpan {
     pub end: usize,
 }
 
+/// Most characters a generated plan name carries, before the extension-like suffix.
+const PLAN_NAME_MAX_CHARS: usize = 48;
+/// First number appended when a plan name is already taken.
+const PLAN_NAME_FIRST_SUFFIX: u64 = 2;
+
+/// One plan saved in a host's plan list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedPlan {
+    /// Unique name the tools use to read the plan.
+    pub name: String,
+    /// Title taken from the plan's first heading or line, else the conversation.
+    pub title: String,
+    /// Markdown contents.
+    pub content: String,
+    /// When the plan was first saved, so lists keep a stable order.
+    pub created: u64,
+}
+
+/// The plans saved for one host, keyed by their unique names.
+#[derive(Default)]
+pub struct PlanStore {
+    plans: BTreeMap<String, SavedPlan>,
+    revision: u64,
+}
+
+impl PlanStore {
+    /// Read stored plans back without replacing ones already in memory.
+    pub fn seed(&mut self, stored: Option<&Value>) {
+        let Some(plans) = stored.and_then(Value::as_array) else {
+            return;
+        };
+        for value in plans {
+            let Some(name) = value["name"].as_str().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if self.plans.contains_key(name) {
+                continue;
+            }
+            self.plans.insert(
+                name.to_owned(),
+                SavedPlan {
+                    name: name.to_owned(),
+                    title: value["title"].as_str().unwrap_or(name).to_owned(),
+                    content: value["content"].as_str().unwrap_or_default().to_owned(),
+                    created: value["created"].as_u64().unwrap_or(0),
+                },
+            );
+        }
+    }
+
+    /// Incremented whenever a plan is saved or seeded, so a host change is noticed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Every saved plan, oldest first.
+    pub fn list(&self) -> Vec<&SavedPlan> {
+        let mut plans: Vec<&SavedPlan> = self.plans.values().collect();
+        plans.sort_by(|left, right| {
+            left.created
+                .cmp(&right.created)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        plans
+    }
+
+    /// The plan under `name`, if it exists.
+    pub fn get(&self, name: &str) -> Option<&SavedPlan> {
+        self.plans.get(name)
+    }
+
+    /// Save `content` as the chat's plan, updating `current` when it still exists or creating a
+    /// new uniquely named plan when it does not.
+    pub fn save(
+        &mut self,
+        current: Option<&str>,
+        content: &str,
+        context: Option<&str>,
+        now: u64,
+    ) -> SavedPlan {
+        let title = plan_title(content, context);
+        self.revision = self.revision.saturating_add(1);
+        if let Some(plan) = current.and_then(|name| self.plans.get_mut(name)) {
+            plan.title = title;
+            plan.content = content.to_owned();
+            return plan.clone();
+        }
+        let name = self.unique_name(&title);
+        let plan = SavedPlan {
+            name: name.clone(),
+            title,
+            content: content.to_owned(),
+            created: now,
+        };
+        self.plans.insert(name, plan.clone());
+        plan
+    }
+
+    /// Serialise every plan for the host's conversation document.
+    pub fn to_json(&self) -> Value {
+        Value::Array(
+            self.list()
+                .into_iter()
+                .map(|plan| {
+                    json!({
+                        "name": plan.name,
+                        "title": plan.title,
+                        "content": plan.content,
+                        "created": plan.created,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn unique_name(&self, title: &str) -> String {
+        let base = plan_slug(title);
+        if !self.plans.contains_key(&base) {
+            return base;
+        }
+        let mut suffix = PLAN_NAME_FIRST_SUFFIX;
+        loop {
+            let candidate = format!("{base}-{suffix}");
+            if !self.plans.contains_key(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+}
+
+/// The first prompt of a conversation, for naming a plan when its text has no title.
+fn first_prompt(turns: &[Turn]) -> Option<&str> {
+    turns.iter().find_map(|turn| match turn {
+        Turn::User { text, .. } if !text.trim().is_empty() => Some(text.trim()),
+        _ => None,
+    })
+}
+
+/// A plan's title, taken from its first Markdown heading, else its first line, else the
+/// conversation context.
+fn plan_title(content: &str, context: Option<&str>) -> String {
+    let heading = content.lines().find_map(|line| {
+        let line = line.trim();
+        let heading = line.strip_prefix('#')?.trim_start_matches('#').trim();
+        (!heading.is_empty()).then_some(heading)
+    });
+    let first_line = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches(['#', '-', '*', '>']).trim());
+    let fallback = context.map(str::trim).filter(|text| !text.is_empty());
+    let title = heading
+        .or(fallback)
+        .or(first_line)
+        .unwrap_or("Plan");
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let too_long = title.chars().count() > TITLE_MAX_CHARS;
+    let mut title: String = title.chars().take(TITLE_MAX_CHARS).collect();
+    if too_long {
+        title.push('…');
+    }
+    title
+}
+
+/// A plan's unique-name base: its title as a lower-case ASCII handle.
+fn plan_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if (ch.is_whitespace() || matches!(ch, '-' | '_'))
+            && !slug.is_empty()
+            && !slug.ends_with('-')
+        {
+            slug.push('-');
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    let mut slug: String = slug.chars().take(PLAN_NAME_MAX_CHARS).collect();
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "plan".to_owned()
+    } else {
+        slug
+    }
+}
+
 /// One conversation's state.
 #[derive(Default)]
 pub struct Agent {
@@ -1059,6 +1253,14 @@ pub struct Agent {
     /// Whether this chat only reads: Plan mode offers the read-only tools and refuses the
     /// rest even if the model asks for one.
     pub plan: bool,
+    /// The plans saved for this host, shared by its chats.
+    pub plans: Rc<RefCell<PlanStore>>,
+    /// The plan this chat last saved or read, kept in the prompt so compaction cannot lose it.
+    pub plan_text: String,
+    /// Unique name of this chat's plan; empty until `save_plan` creates one.
+    pub plan_name: String,
+    /// Title extracted for this chat's plan.
+    pub plan_title: String,
     /// The scopes whose tools this conversation carries.
     pub loaded: Loaded,
     /// Characters the last request spent on the system prompt and the tool schemas.
@@ -1283,6 +1485,9 @@ impl Agent {
         self.tools_used.clear();
         self.offered_tools.clear();
         self.plan = false;
+        self.plan_text.clear();
+        self.plan_name.clear();
+        self.plan_title.clear();
         self.script = None;
         self.spawn_request = None;
         self.pending_reports.clear();
@@ -3606,6 +3811,103 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 let output = self.host_listing();
                 self.settle(call, turn, TOOL_HOSTS_LIST.to_owned(), output, false, session);
             }
+            TOOL_SAVE_PLAN => {
+                let content = arguments["content"].as_str().unwrap_or_default().to_owned();
+                let label = call_label(&call);
+                if content.trim().is_empty() {
+                    self.settle(call, turn, label, "content must not be empty.".to_owned(), true, session);
+                    return;
+                }
+                if content.len() > tools::MAX_PLAN_CHARS {
+                    self.settle(
+                        call,
+                        turn,
+                        label,
+                        format!("The plan is longer than {} bytes.", tools::MAX_PLAN_CHARS),
+                        true,
+                        session,
+                    );
+                    return;
+                }
+                let context = first_prompt(&self.turns).map(str::to_owned);
+                let current = (!self.plan_name.is_empty()).then_some(self.plan_name.as_str());
+                let plan = self
+                    .plans
+                    .borrow_mut()
+                    .save(current, &content, context.as_deref(), self.now_ms);
+                self.plan_name = plan.name.clone();
+                self.plan_title = plan.title.clone();
+                self.plan_text = plan.content.clone();
+                let output = format!(
+                    "Saved plan \"{}\" as {}. Call {TOOL_LIST_PLANS} to see this host's plans.",
+                    plan.title, plan.name
+                );
+                self.settle(call, turn, label, output, false, session);
+            }
+            TOOL_READ_PLAN => {
+                let label = call_label(&call);
+                let asked = arguments["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.plan_name.clone());
+                if asked.is_empty() {
+                    self.settle(
+                        call,
+                        turn,
+                        label,
+                        format!("No plan is open in this chat. Call {TOOL_LIST_PLANS} to pick one."),
+                        true,
+                        session,
+                    );
+                    return;
+                }
+                let plan = self.plans.borrow().get(&asked).cloned();
+                let Some(plan) = plan else {
+                    self.settle(
+                        call,
+                        turn,
+                        label,
+                        format!(
+                            "There is no plan named \"{asked}\". Call {TOOL_LIST_PLANS} to see the plans saved on this host."
+                        ),
+                        true,
+                        session,
+                    );
+                    return;
+                };
+                self.plan_name = plan.name.clone();
+                self.plan_title = plan.title.clone();
+                self.plan_text = plan.content.clone();
+                let output = format!(
+                    "{} ({})\n\n{}",
+                    plan.title, plan.name, plan.content
+                );
+                self.settle(call, turn, label, output, false, session);
+            }
+            TOOL_LIST_PLANS => {
+                let label = call_label(&call);
+                let output = {
+                    let store = self.plans.borrow();
+                    let plans = store.list();
+                    if plans.is_empty() {
+                        "No plans saved on this host yet.".to_owned()
+                    } else {
+                        let mut lines = vec!["Plans saved on this host:".to_owned()];
+                        for plan in plans {
+                            let current = if plan.name == self.plan_name {
+                                " (current)"
+                            } else {
+                                ""
+                            };
+                            lines.push(format!("- {} — {}{}", plan.name, plan.title, current));
+                        }
+                        lines.join("\n")
+                    }
+                };
+                self.settle(call, turn, label, output, false, session);
+            }
             TOOL_RUN_COMMAND => {
                 let Some(command) = arguments["command"]
                     .as_str()
@@ -4533,6 +4835,10 @@ task needs to load it, or call it from inside run_script with `await tools.{name
         agent.allow_all = self.allow_all;
         agent.allow_long_scripts = self.allow_long_scripts;
         agent.plan = self.plan;
+        agent.plans = Rc::clone(&self.plans);
+        agent.plan_text = self.plan_text.clone();
+        agent.plan_name = self.plan_name.clone();
+        agent.plan_title = self.plan_title.clone();
         agent.tools = self.tools.clone();
         agent.max_subagents = self.max_subagents;
         agent
@@ -5860,6 +6166,12 @@ pub fn call_label(call: &ApiToolCall) -> String {
             "cd {}",
             arguments["path"].as_str().unwrap_or_default().trim()
         ),
+        TOOL_SAVE_PLAN => "save plan".to_owned(),
+        TOOL_READ_PLAN => format!(
+            "read plan {}",
+            arguments["name"].as_str().unwrap_or_default().trim()
+        ),
+        TOOL_LIST_PLANS => "list plans".to_owned(),
         TOOL_RUN_COMMAND_BACKGROUND => format!(
             "$ {} (background)",
             arguments["command"].as_str().unwrap_or_default()
@@ -8666,6 +8978,102 @@ mod tests {
             matches!(agent.phase, Some(Phase::Running { .. })),
             "no approval"
         );
+    }
+
+    #[test]
+    fn plan_mode_saves_names_lists_and_reads_plans() {
+        let mut agent = Agent::new();
+        agent.plan = true;
+        assert!(agent.offers_tool(TOOL_SAVE_PLAN));
+        assert!(agent.offers_tool(TOOL_READ_PLAN));
+        assert!(agent.offers_tool(TOOL_LIST_PLANS));
+        let mut fake = FakeSession::default();
+        agent.now_ms = 100;
+        let saved = run_tool(
+            &mut agent,
+            &mut fake,
+            TOOL_SAVE_PLAN,
+            r###"{"content":"## Fix daemon socket\n- inspect the daemon"}"###,
+        );
+        assert!(saved.contains("Fix daemon socket"), "{saved}");
+        assert_eq!(agent.plan_name, "fix-daemon-socket");
+        assert_eq!(agent.plan_title, "Fix daemon socket");
+        assert_eq!(agent.plan_text, "## Fix daemon socket\n- inspect the daemon");
+
+        // Without a heading, the chat's first prompt names the plan.
+        let mut contextual = Agent::new();
+        assert!(contextual.push_user("Restart the daemon safely", UserMeta::default()));
+        run_tool(
+            &mut contextual,
+            &mut fake,
+            TOOL_SAVE_PLAN,
+            r###"{"content":"- inspect the unit\n- restart it"}"###,
+        );
+        assert_eq!(contextual.plan_title, "Restart the daemon safely");
+        assert_eq!(contextual.plan_name, "restart-the-daemon-safely");
+
+        agent.now_ms = 200;
+        run_tool(
+            &mut agent,
+            &mut fake,
+            TOOL_SAVE_PLAN,
+            r###"{"content":"# Fix daemon socket\n- inspect and restart"}"###,
+        );
+        assert_eq!(agent.plan_name, "fix-daemon-socket", "an update keeps its name");
+        assert_eq!(agent.plan_text, "# Fix daemon socket\n- inspect and restart");
+
+        agent.plan_name.clear();
+        agent.plan_title.clear();
+        agent.plan_text.clear();
+        agent.now_ms = 300;
+        let saved = run_tool(
+            &mut agent,
+            &mut fake,
+            TOOL_SAVE_PLAN,
+            r###"{"content":"# Fix daemon socket\n- another plan"}"###,
+        );
+        assert_eq!(agent.plan_name, "fix-daemon-socket-2", "{saved}");
+
+        let listed = run_tool(&mut agent, &mut fake, TOOL_LIST_PLANS, "{}");
+        assert!(
+            listed.contains("- fix-daemon-socket — Fix daemon socket"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("- fix-daemon-socket-2 — Fix daemon socket (current)"),
+            "{listed}"
+        );
+
+        let read = run_tool(
+            &mut agent,
+            &mut fake,
+            TOOL_READ_PLAN,
+            r#"{"name":"fix-daemon-socket"}"#,
+        );
+        assert!(read.contains("inspect and restart"), "{read}");
+        assert_eq!(agent.plan_name, "fix-daemon-socket");
+
+        // Two chats on one host share one plan list and still get unique names.
+        let shared = Rc::new(RefCell::new(PlanStore::default()));
+        let mut first = Agent::new();
+        first.plans = Rc::clone(&shared);
+        let mut second = Agent::new();
+        second.plans = Rc::clone(&shared);
+        run_tool(
+            &mut first,
+            &mut fake,
+            TOOL_SAVE_PLAN,
+            r###"{"content":"# Audit the host\n- check users"}"###,
+        );
+        let listed = run_tool(&mut second, &mut fake, TOOL_LIST_PLANS, "{}");
+        assert!(listed.contains("audit-the-host"), "{listed}");
+        run_tool(
+            &mut second,
+            &mut fake,
+            TOOL_SAVE_PLAN,
+            r###"{"content":"# Audit the host\n- check ports"}"###,
+        );
+        assert_eq!(second.plan_name, "audit-the-host-2");
     }
 
     #[test]

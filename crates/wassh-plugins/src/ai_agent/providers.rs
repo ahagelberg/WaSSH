@@ -366,13 +366,7 @@ impl OpenAiStream {
         let json: Value = serde_json::from_str(payload).ok()?;
         let usage = &json["usage"];
         if usage.is_object() {
-            self.usage = Some(Usage {
-                input: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
-                output: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
-                cached_input: usage["prompt_tokens_details"]["cached_tokens"]
-                    .as_u64()
-                    .unwrap_or(0) as u32,
-            });
+            self.usage = Some(openai_usage(usage));
         }
         if let Some(reason) = json["choices"][0]["finish_reason"].as_str()
             && !reason.is_empty()
@@ -436,6 +430,27 @@ impl OpenAiStream {
             stop_reason: self.stop_reason,
             usage: self.usage,
         }
+    }
+}
+
+/// OpenAI-compatible providers report cached input in `prompt_tokens_details`, while
+/// DeepSeek reports it as `prompt_cache_hit_tokens`.
+fn openai_usage(usage: &Value) -> Usage {
+    let cached = usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(usage["prompt_cache_hit_tokens"].as_u64().unwrap_or(0))
+        .min(u32::MAX as u64) as u32;
+    Usage {
+        input: usage["prompt_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32,
+        output: usage["completion_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32,
+        cached_input: cached,
     }
 }
 
@@ -816,13 +831,7 @@ pub fn complete_blocking(request: &CompletionRequest) -> Result<Completion, Stri
                 reasoning_content: message["reasoning_content"].as_str().map(str::to_owned),
                 tool_calls,
                 stop_reason: json["choices"][0]["finish_reason"].as_str().map(str::to_owned),
-                usage: Some(Usage {
-                    input: json["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as u32,
-                    output: json["usage"]["completion_tokens"].as_u64().unwrap_or(0) as u32,
-                    cached_input: json["usage"]["prompt_tokens_details"]["cached_tokens"]
-                        .as_u64()
-                        .unwrap_or(0) as u32,
-                }),
+                usage: Some(openai_usage(&json["usage"])),
             })
         }
         Protocol::Anthropic => {
@@ -1138,6 +1147,28 @@ mod tests {
         assert_eq!(completion.tool_calls[0].id, "c1");
         assert_eq!(completion.tool_calls[0].name, "run_command");
         assert_eq!(completion.tool_calls[0].arguments, r#"{"command":"uptime"}"#);
+    }
+
+    #[test]
+    fn openai_usage_reads_cached_tokens_in_both_provider_shapes() {
+        let standard = openai_usage(&json!({
+            "prompt_tokens": 1_200,
+            "completion_tokens": 40,
+            "prompt_tokens_details": { "cached_tokens": 900 }
+        }));
+        assert_eq!(standard.input, 1_200);
+        assert_eq!(standard.output, 40);
+        assert_eq!(standard.cached_input, 900);
+
+        let deepseek = openai_usage(&json!({
+            "prompt_tokens": 1_000,
+            "completion_tokens": 30,
+            "prompt_cache_hit_tokens": 700,
+            "prompt_cache_miss_tokens": 300
+        }));
+        assert_eq!(deepseek.input, 1_000);
+        assert_eq!(deepseek.output, 30);
+        assert_eq!(deepseek.cached_input, 700);
     }
 
     #[test]

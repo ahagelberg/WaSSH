@@ -585,6 +585,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             painted = output.shapes.len();
@@ -624,6 +625,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             texts.clear();

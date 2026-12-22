@@ -3081,6 +3081,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         };
         Plugin::poll(plugin, &mut context);
     }
@@ -3117,6 +3118,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             let shapes = std::mem::take(&mut output.shapes);
@@ -3167,6 +3169,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let mut output = ctx.run_ui(input, |ui| plugin.show(ui, &mut context));
             for clipped in std::mem::take(&mut output.shapes) {
@@ -3354,6 +3357,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             output.drop_without_applying_deltas();
@@ -3464,6 +3468,7 @@ mod tests {
                 secret_writes: Vec::new(),
                 remote: None,
                 mounts: None,
+                shared_chats: None,
             };
             let output = ctx.run_ui(input.clone(), |ui| plugin.show(ui, &mut context));
             output.drop_without_applying_deltas();

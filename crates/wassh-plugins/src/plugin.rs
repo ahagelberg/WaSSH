@@ -58,6 +58,10 @@ pub struct PluginContext<'a> {
     /// Mounts outlive a tab and are shared by every pane, so this is the app's list, not
     /// the pane's.
     pub mounts: Option<Rc<RefCell<dyn RemoteMounts>>>,
+    /// Chats shared by the AI panels on the same host, when the host offers them.
+    ///
+    /// Each panel keeps its own open chat; the list of chats and their contents is shared.
+    pub shared_chats: Option<Rc<RefCell<crate::ai_agent::SharedChats>>>,
 }
 
 // How many pane values have been written, per thread.
@@ -686,6 +690,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         };
         assert!(context.is_connected());
         context.set_text("text", "hello");
@@ -708,6 +713,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         };
         assert!(!context.is_connected());
         assert_eq!(context.text("text"), Some("hello"));
@@ -732,6 +738,7 @@ mod tests {
             secret_writes: Vec::new(),
             remote: None,
             mounts: None,
+            shared_chats: None,
         }
     }
 

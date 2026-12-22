@@ -365,6 +365,7 @@ mod tests {
                         secret_writes: Vec::new(),
                         remote: None,
                         mounts: None,
+                        shared_chats: None,
                     };
                     plugin.show(&mut pane, &mut context);
                 }
