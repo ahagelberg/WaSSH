@@ -19,8 +19,8 @@ use wassh_ui::widgets::{
 };
 
 use super::agent::{
-    Agent, AgentQuestion, CompactSpan, Phase, PlanStore, SUMMARY_SYSTEM_PROMPT, Subagent,
-    SubagentEnd, SubagentState, ToolSettings, Turn, UsageLog, UserMeta, Waiting,
+    Agent, AgentQuestion, CompactSpan, GIT_AUTH_RETRY, Phase, PlanStore, SUMMARY_SYSTEM_PROMPT,
+    Subagent, SubagentEnd, SubagentState, ToolSettings, Turn, UsageLog, UserMeta, Waiting,
     history_from_json, history_to_json, subagents_from_json, subagents_to_json, turns_from_json,
     turns_to_json,
 };
@@ -702,6 +702,14 @@ enum SudoAnswer {
     Cancel,
 }
 
+/// What the user did with the git credentials card.
+enum GitAuthAnswer {
+    /// Run the command with the username and password they typed.
+    Submit(String, String),
+    /// Leave the command unrun.
+    Cancel,
+}
+
 /// One call's numbers, summed for the usage totals and drawn as one point of its chart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UsageCall {
@@ -953,6 +961,12 @@ pub struct AiAgent {
     /// The sudo command whose card took the keyboard, so a field that lost focus is not
     /// pulled back to it.
     sudo_focused: Option<String>,
+    /// The username being typed into the git credentials card.
+    git_username: String,
+    /// The password being typed into the git credentials card.
+    git_password: String,
+    /// The git command whose credentials card took the keyboard, so its fields focus once.
+    git_focused: Option<String>,
     /// Whether the window had the keyboard last frame, so losing it and getting it back can
     /// hand a prompt card its field again.
     window_focused: bool,
@@ -1099,6 +1113,9 @@ impl Default for AiAgent {
             renaming: None,
             sudo: String::new(),
             sudo_focused: None,
+            git_username: String::new(),
+            git_password: String::new(),
+            git_focused: None,
             window_focused: false,
             host_password: String::new(),
             host_focused: None,
@@ -1479,6 +1496,9 @@ impl AiAgent {
         self.questions = QuestionWizard::default();
         self.sudo.clear();
         self.sudo_focused = None;
+        self.git_username.clear();
+        self.git_password.clear();
+        self.git_focused = None;
         self.host_password.clear();
         self.host_focused = None;
         self.editing = None;
@@ -1523,6 +1543,9 @@ impl AiAgent {
         self.questions = QuestionWizard::default();
         self.sudo.clear();
         self.sudo_focused = None;
+        self.git_username.clear();
+        self.git_password.clear();
+        self.git_focused = None;
         self.host_password.clear();
         self.host_focused = None;
         self.view = ChatView::Chat;
@@ -5716,6 +5739,8 @@ struct Prompts {
     asking: Option<(String, Vec<AgentQuestion>)>,
     /// Sudo card: the command and why it needs root.
     sudo: Option<(String, Option<String>)>,
+    /// Git credentials card: the command and whether the last credentials were refused.
+    git_auth: Option<(String, bool)>,
     /// Host card: what it asks, and the saved host it is about.
     host: Option<(HostCard, RemoteHost)>,
 }
@@ -5757,6 +5782,9 @@ impl Prompts {
             sudo: agent
                 .sudo_prompt()
                 .map(|(command, reason)| (command.to_owned(), reason.map(str::to_owned))),
+            git_auth: agent
+                .git_auth_prompt()
+                .map(|(command, retry)| (command.to_owned(), retry)),
             host: agent.host_card().map(|(card, host)| (card, host.clone())),
         }
     }
@@ -5768,6 +5796,7 @@ impl Prompts {
             && self.extending.is_none()
             && self.asking.is_none()
             && self.sudo.is_none()
+            && self.git_auth.is_none()
             && self.host.is_none()
     }
 }
@@ -5787,6 +5816,8 @@ struct PromptAnswers {
     answers: Option<Vec<String>>,
     /// The sudo card.
     sudo: Option<SudoAnswer>,
+    /// The git credentials card.
+    git_auth: Option<GitAuthAnswer>,
     /// Host card: allow the connection, and remember the answer for this host.
     host: Option<(bool, bool)>,
     /// The password typed for the host being connected.
@@ -5867,6 +5898,12 @@ impl AiAgent {
         // No sudo card means the next one takes the keyboard again.
         if prompts.sudo.is_none() {
             self.sudo_focused = None;
+        }
+        // Credentials typed for a card that is gone are not kept for the next one.
+        if prompts.git_auth.is_none() {
+            self.git_focused = None;
+            self.git_username.clear();
+            self.git_password.clear();
         }
         // A password typed for a card that is gone is not kept for the next one.
         if prompts.host.is_none() {
@@ -6284,6 +6321,110 @@ script normally stops after {} seconds of JavaScript.",
             );
         }
 
+        // The git credentials card: the command a server wants a username and password for.
+        if let Some((command, retry)) = &prompts.git_auth {
+            prompt_card(
+                ui,
+                palette,
+                "git-auth",
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(if *retry {
+                            "Git authentication failed"
+                        } else {
+                            "Git authentication required"
+                        })
+                        .size(12.0)
+                        .strong()
+                        .color(to_color32(palette.text)),
+                    );
+                    prompt_command(ui, palette, command);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(if *retry {
+                                GIT_AUTH_RETRY
+                            } else {
+                                "Enter the username and password for the git server."
+                            })
+                            .size(11.0)
+                            .color(muted),
+                        )
+                        .wrap(),
+                    );
+                },
+                |ui| {
+                    let room = (ui.available_width() - PROMPT_CARD_GAP).max(MIN_ANSWER_WIDTH);
+                    let ready =
+                        !self.git_username.trim().is_empty() && !self.git_password.is_empty();
+                    ui.allocate_ui_with_layout(
+                        egui::Vec2::new(room, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(room);
+                            // The measuring copy of the card must not take the keyboard.
+                            let measuring = ui.is_sizing_pass();
+                            // Read the key before the fields: a focused single-line field takes
+                            // Enter as its own submission.
+                            let submitted = !measuring
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            let username =
+                                text_input(ui, palette, &mut self.git_username, "username");
+                            let password = password_input(
+                                ui,
+                                palette,
+                                &mut self.git_password,
+                                "password",
+                            );
+                            // The card just appeared: the username field takes the keyboard.
+                            if !measuring && self.git_focused.as_deref() != Some(command.as_str())
+                            {
+                                self.git_focused = Some(command.clone());
+                                username.request_focus();
+                            }
+                            if !measuring && submitted {
+                                if username.has_focus() || username.lost_focus() {
+                                    // Enter in the username moves on to the password.
+                                    password.request_focus();
+                                } else if password.has_focus() || password.lost_focus() {
+                                    if ready {
+                                        answers.git_auth = Some(GitAuthAnswer::Submit(
+                                            self.git_username.trim().to_owned(),
+                                            self.git_password.clone(),
+                                        ));
+                                    }
+                                }
+                                ui.input_mut(|input| {
+                                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
+                            }
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        if Button::new("Continue")
+                            .compact()
+                            .primary()
+                            .enabled(ready)
+                            .show(ui, palette)
+                            .clicked()
+                        {
+                            answers.git_auth = Some(GitAuthAnswer::Submit(
+                                self.git_username.trim().to_owned(),
+                                self.git_password.clone(),
+                            ));
+                        }
+                        if Button::new("Cancel")
+                            .compact()
+                            .kind(ButtonKind::Danger)
+                            .show(ui, palette)
+                            .clicked()
+                        {
+                            answers.git_auth = Some(GitAuthAnswer::Cancel);
+                        }
+                    });
+                },
+            );
+        }
+
         // The host card: another machine a call wants to reach, or the password it needs.
         if let Some((card, host)) = &prompts.host {
             prompt_card(
@@ -6443,6 +6584,7 @@ script normally stops after {} seconds of JavaScript.",
     fn note_window_focus(&mut self, focused: bool) {
         if focused && !self.window_focused {
             self.sudo_focused = None;
+            self.git_focused = None;
             self.host_focused = None;
         }
         self.window_focused = focused;
@@ -7606,6 +7748,20 @@ impl Plugin for AiAgent {
                     return;
                 }
 
+                // Files dropped on the pane are attached to the next message, the way the
+                // attach button and a pasted image are.
+                let dropped: Vec<String> = ui.ctx().input(|input| {
+                    input
+                        .raw
+                        .dropped_files
+                        .iter()
+                        .map(|file| file.path().to_string_lossy().into_owned())
+                        .collect()
+                });
+                for path in dropped {
+                    self.attach(&path);
+                }
+
                 // A run cut off before the model answered can be picked up again.
                 if self.agent.can_resume() {
                     let mut resume = false;
@@ -7746,7 +7902,9 @@ impl Plugin for AiAgent {
                                         && self.attachments.len() < MAX_ATTACHMENTS,
                                 )
                                 .show(ui, palette)
-                                .on_hover_text("Attach files, or paste an image into the prompt.");
+                                .on_hover_text(
+                                    "Attach files, paste an image, or drop files on the pane.",
+                                );
                             if attach.clicked() {
                                 self.pick_attachments();
                             }
@@ -8084,6 +8242,23 @@ impl Plugin for AiAgent {
             Some(SudoAnswer::Cancel) => self.prompt_agent(prompt_target).cancel_sudo(&mut session),
             None => {}
         }
+        match prompts.git_auth {
+            Some(GitAuthAnswer::Submit(username, password)) => {
+                self.git_username.clear();
+                self.git_password.clear();
+                self.git_focused = None;
+                self.prompt_agent(prompt_target)
+                    .submit_git_auth(&username, &password, &mut session);
+            }
+            Some(GitAuthAnswer::Cancel) => {
+                self.git_username.clear();
+                self.git_password.clear();
+                self.git_focused = None;
+                self.prompt_agent(prompt_target)
+                    .cancel_git_auth(&mut session);
+            }
+            None => {}
+        }
         // A sub-agent's "always" answers join the main conversation, so every other
         // sub-agent and the next run inherit them.
         match prompt_target {
@@ -8331,6 +8506,21 @@ mod tests {
             events,
             ..Default::default()
         };
+        frame_bodies_with(plugin, settings, ctx, input)
+    }
+
+    /// One frame with an explicit raw input: the pane's painted text, rectangles and
+    /// platform commands.
+    fn frame_bodies_with(
+        plugin: &mut AiAgent,
+        settings: &mut serde_json::Map<String, Value>,
+        ctx: &egui::Context,
+        input: egui::RawInput,
+    ) -> (
+        Vec<(egui::Rect, String)>,
+        Vec<egui::Rect>,
+        Vec<egui::OutputCommand>,
+    ) {
         let mut context = PluginContext {
             palette: Palette::dark(),
             host_label: "dev".to_owned(),
@@ -10190,6 +10380,7 @@ mod tests {
                 then: super::super::agent::CommandThen::Return,
                 host: None,
                 sudo: None,
+                git: None,
             },
         });
         let texts = painted(&mut plugin);
@@ -11207,6 +11398,66 @@ mod tests {
         assert!(
             message.starts_with("[Attached image dot.png]"),
             "{message}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A dropped file path as the windowing layer supplies it.
+    #[derive(Debug)]
+    struct DroppedPath(std::path::PathBuf);
+
+    impl egui::DroppedFile for DroppedPath {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn a_file_dropped_on_the_pane_is_attached_to_the_next_message() {
+        let dir = std::env::temp_dir().join(format!("wassh-ai-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp folder");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "dropped notes").expect("the dropped file");
+        let mut settings = serde_json::Map::new();
+        let mut plugin = AiAgent::default();
+        let ctx = egui::Context::default();
+        frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let dropped = |path: &std::path::Path| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(WIDE_PANE, 760.0),
+            )),
+            dropped_files: vec![
+                std::sync::Arc::new(DroppedPath(path.to_path_buf())) as egui::DroppedFileHandle,
+            ],
+            ..Default::default()
+        };
+
+        frame_bodies_with(&mut plugin, &mut settings, &ctx, dropped(&path));
+        assert_eq!(plugin.attachments.len(), 1, "{:?}", plugin.error);
+        assert_eq!(plugin.attachments[0].name(), "notes.txt");
+        let message = plugin.message_with_attachments("summarise this", None);
+        assert!(
+            message.contains("[Attached file notes.txt]\ndropped notes"),
+            "{message}"
+        );
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        assert!(
+            rows.iter().any(|(_, _, text)| text.contains("notes.txt")),
+            "the attachment chip is painted: {rows:?}"
+        );
+
+        // A page without a prompt has nowhere to attach the dropped file.
+        plugin.view = ChatView::Stats(None);
+        frame_bodies_with(&mut plugin, &mut settings, &ctx, dropped(&path));
+        assert_eq!(
+            plugin.attachments.len(),
+            1,
+            "the stats page has no prompt"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -14087,6 +14338,69 @@ mod tests {
         );
         assert!(texts.contains(&"Continue"), "no way to go on: {texts:?}");
         assert!(texts.contains(&"Cancel"), "no way out: {texts:?}");
+    }
+
+    #[test]
+    fn the_git_auth_card_takes_a_username_and_password() {
+        let mut plugin = AiAgent::default();
+        plugin.agent.phase = Some(Phase::GitAuth {
+            call: super::super::protocol::ApiToolCall {
+                id: "c1".to_owned(),
+                name: super::super::protocol::TOOL_RUN_COMMAND.to_owned(),
+                arguments: r#"{"command":"git push"}"#.to_owned(),
+            },
+            command: "git push origin main".to_owned(),
+            retry: false,
+        });
+        let mut settings = serde_json::Map::new();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        }
+        let rows = frame(&mut plugin, &mut settings, &ctx, Vec::new());
+        let texts: Vec<&str> = rows.iter().map(|(_, _, text)| text.as_str()).collect();
+        assert!(
+            texts.contains(&"Git authentication required"),
+            "the card is missing: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"git push origin main"),
+            "the command is not shown: {texts:?}"
+        );
+        assert_eq!(
+            plugin.git_focused.as_deref(),
+            Some("git push origin main"),
+            "the username field did not take the keyboard"
+        );
+
+        // Typing lands in the username field; Enter moves on to the password field.
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Text("alice".to_owned())],
+        );
+        assert_eq!(plugin.git_username, "alice");
+        frame(&mut plugin, &mut settings, &ctx, key(egui::Key::Enter));
+        frame(
+            &mut plugin,
+            &mut settings,
+            &ctx,
+            vec![egui::Event::Text("s3cret".to_owned())],
+        );
+        assert_eq!(
+            plugin.git_password, "s3cret",
+            "typing did not move to the password field"
+        );
+        frame(&mut plugin, &mut settings, &ctx, key(egui::Key::Enter));
+        assert!(
+            plugin.agent.git_auth_prompt().is_none(),
+            "the card was not answered"
+        );
+        assert!(
+            plugin.git_username.is_empty() && plugin.git_password.is_empty(),
+            "the credentials were kept after the card closed"
+        );
     }
 
     #[test]

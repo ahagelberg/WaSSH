@@ -88,6 +88,21 @@ pub const SUDO_AUTH_FAILED_MARKER: &str = "__WASSH_SUDO_FAILED__";
 pub const SUDO_REFUSED: &str = "sudo refused the password.";
 /// Said on the sudo card when the password just tried was refused.
 pub const SUDO_RETRY: &str = "The password was refused. Try again, or Cancel to give up.";
+/// Said on the git credentials card when the credentials just tried were refused.
+pub const GIT_AUTH_RETRY: &str =
+    "The username or password was refused. Try again, or Cancel to give up.";
+/// Lines a git command prints when its server wants a username and password.
+const GIT_AUTH_MARKERS: [&str; 7] = [
+    "could not read username for",
+    "could not read password for",
+    "authentication failed for",
+    "invalid username or password",
+    "http basic: access denied",
+    "returned error: 401",
+    "terminal prompts disabled",
+];
+/// Environment that stops git waiting on a terminal prompt the agent cannot answer.
+const GIT_PROMPT_DISABLED: &str = "export GIT_TERMINAL_PROMPT=0; ";
 /// Said to the model when a command needed root it did not have.
 pub const SUDO_HINT: &str =
     "[This command needs root: call run_sudo with it so the user can type their password.]";
@@ -362,6 +377,15 @@ pub enum Phase {
         /// Why it needs root, when the model said.
         reason: Option<String>,
     },
+    /// A git command needs the username and password for its server.
+    GitAuth {
+        /// The call being answered.
+        call: ApiToolCall,
+        /// The command to run again with the credentials.
+        command: String,
+        /// Whether credentials were already tried and refused.
+        retry: bool,
+    },
 }
 
 /// What a pending tool waits on.
@@ -390,6 +414,28 @@ impl SudoAttempt {
     }
 }
 
+/// A git command waiting on the username and password for its server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitAttempt {
+    /// The call the credentials are for.
+    pub call: ApiToolCall,
+    /// The command to run again with the credentials.
+    pub command: String,
+    /// Whether the credentials were already tried and refused.
+    pub refused: bool,
+}
+
+impl GitAttempt {
+    /// The prompt this attempt came from.
+    fn into_phase(self) -> Phase {
+        Phase::GitAuth {
+            call: self.call,
+            command: self.command,
+            retry: self.refused,
+        }
+    }
+}
+
 /// What a pending tool waits on.
 pub enum Waiting {
     /// A shell command on the session.
@@ -402,6 +448,8 @@ pub enum Waiting {
         host: Option<String>,
         /// The sudo attempt behind it, when it ran with a password.
         sudo: Option<SudoAttempt>,
+        /// The git command behind it, when it can ask for credentials.
+        git: Option<GitAttempt>,
     },
     /// A sub-agent, until it answers.
     Subagent {
@@ -1449,6 +1497,16 @@ impl Agent {
         }
     }
 
+    /// Whether the pane is asking for git credentials, and whether the last ones were refused.
+    pub fn git_auth_prompt(&self) -> Option<(&str, bool)> {
+        match &self.phase {
+            Some(Phase::GitAuth {
+                command, retry, ..
+            }) => Some((command.as_str(), *retry)),
+            _ => None,
+        }
+    }
+
     /// Whether the run is parked on the user rather than on a tool.
     pub fn needs_user(&self) -> bool {
         self.approving()
@@ -1456,6 +1514,7 @@ impl Agent {
             || self.extending()
             || self.asking()
             || self.sudo_prompt().is_some()
+            || self.git_auth_prompt().is_some()
             || self.connecting()
     }
 
@@ -1467,6 +1526,7 @@ impl Agent {
             || self.extending()
             || self.asking()
             || self.sudo_prompt().is_some()
+            || self.git_auth_prompt().is_some()
             || self.connecting()
             || self.spawning()
     }
@@ -1979,10 +2039,13 @@ impl Agent {
 
     /// Whether the running script has outlived its budget and the grace that follows it.
     ///
-    /// Waiting for the user to answer a question does not count, so the run stays alive
-    /// while the question card is open.
+    /// Waiting for the user to answer a question or enter git credentials does not count,
+    /// so the run stays alive while a prompt card is open.
     fn script_outlived_its_run(&self) -> bool {
-        if matches!(self.phase, Some(Phase::Asking { .. })) {
+        if matches!(
+            self.phase,
+            Some(Phase::Asking { .. } | Phase::GitAuth { .. })
+        ) {
             return false;
         }
         self.script
@@ -2190,7 +2253,8 @@ belongs in run_command_background, or a script that asks for more time."
         }
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         let command = arguments["command"].as_str().unwrap_or_default();
-        if command_needs_sudo(command) {
+        // Git may stop on a password prompt, which has to go through the turn's waiting slot.
+        if command_needs_sudo(command) || command_uses_git(command) {
             return false;
         }
         if !self.call_host(call).is_ok_and(|host| host.is_none()) {
@@ -2328,6 +2392,9 @@ belongs in run_command_background, or a script that asks for more time."
             Settle(String, String, bool),
             /// Ask for the sudo password again: the one given was refused.
             Sudo(SudoAttempt),
+            /// Ask for the git server's username and password, or ask again when they were
+            /// refused.
+            GitAuth(GitAttempt),
             /// Settle the tool call, then show the image to the model.
             SettleImage {
                 label: String,
@@ -2358,9 +2425,11 @@ belongs in run_command_background, or a script that asks for more time."
                 then,
                 host,
                 sudo,
+                git,
             } => {
                 let (key, then, host) = (key.clone(), then.clone(), host.clone());
                 let sudo = sudo.clone();
+                let git = git.clone();
                 let (output, failure) = match session.as_ref() {
                     Some(access) => (
                         access.output(&key).cloned(),
@@ -2438,6 +2507,10 @@ belongs in run_command_background, or a script that asks for more time."
                         // another try instead of a new round trip to the model.
                         if refused_sudo && let Some(attempt) = sudo {
                             Ready::Sudo(attempt)
+                        } else if let Some(attempt) = git.filter(|_| needs_git_auth(&visible)) {
+                            // A git command got as far as the server's password prompt: ask
+                            // the user instead of failing the call.
+                            Ready::GitAuth(attempt)
                         } else {
                             Ready::Settle(
                                 self.turn_label(turn, &call),
@@ -2813,6 +2886,10 @@ maxChars (cap {}) if the rest matters.]",
             Ready::Sudo(attempt) => {
                 // Nothing ran: the same call waits on a new password.
                 self.phase = Some(attempt.into_phase(true));
+            }
+            Ready::GitAuth(attempt) => {
+                // Nothing completed: the same call waits on credentials.
+                self.phase = Some(attempt.into_phase());
             }
             Ready::ReadRemote { path, max, then } => {
                 self.start_read(call, turn, path, max, then, session);
@@ -5349,9 +5426,41 @@ task needs to load it, or call it from inside run_script with `await tools.{name
         turn: usize,
         session: Session<'_, '_>,
     ) {
+        self.exec_command_with(call, command, sudo_stdin, None, turn, session);
+    }
+
+    /// Run a git command again with the username and password the user entered.
+    fn exec_git_command(
+        &mut self,
+        call: ApiToolCall,
+        command: String,
+        username: &str,
+        password: &str,
+        turn: usize,
+        session: Session<'_, '_>,
+    ) {
+        self.exec_command_with(
+            call,
+            command,
+            None,
+            Some((username.to_owned(), password.to_owned())),
+            turn,
+            session,
+        );
+    }
+
+    fn exec_command_with(
+        &mut self,
+        call: ApiToolCall,
+        command: String,
+        sudo_stdin: Option<String>,
+        git_auth: Option<(String, String)>,
+        turn: usize,
+        session: Session<'_, '_>,
+    ) {
         // A command that calls `sudo` cannot answer the password prompt itself, so it
         // waits for the user instead of running blind.
-        if sudo_stdin.is_none() && command_needs_sudo(&command) {
+        if git_auth.is_none() && sudo_stdin.is_none() && command_needs_sudo(&command) {
             self.phase = Some(Phase::Sudo {
                 call,
                 command,
@@ -5377,12 +5486,29 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             command: command.clone(),
             reason: None,
         });
-        match &sudo_stdin {
-            Some(password) => {
+        let git = sudo_stdin.is_none()
+            && command_uses_git(&command)
+            && !command_needs_sudo(&command);
+        let git = git.then(|| GitAttempt {
+            call: call.clone(),
+            command: command.clone(),
+            refused: git_auth.is_some(),
+        });
+        match (&sudo_stdin, &git_auth) {
+            (Some(password), _) => {
                 let wrapped = wrap_command_with_sudo_in(self.cwd(), &prefix, &command);
                 access.exec_input(&self.keys.exec, &wrapped, password);
             }
-            None => {
+            (None, Some((username, password))) => {
+                let wrapped = wrap_command_with_git_auth_in(self.cwd(), &prefix, &command);
+                let input = format!("{username}\n{password}");
+                access.exec_input(&self.keys.exec, &wrapped, &input);
+            }
+            (None, None) if git.is_some() => {
+                let wrapped = wrap_command_with_git_in(self.cwd(), &prefix, &command);
+                access.exec(&self.keys.exec, &wrapped);
+            }
+            (None, None) => {
                 let wrapped = wrap_command_in(self.cwd(), &prefix, &command);
                 access.exec(&self.keys.exec, &wrapped);
             }
@@ -5395,6 +5521,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 then: CommandThen::Return,
                 host: self.active_host.clone(),
                 sudo,
+                git,
             },
         });
     }
@@ -5432,6 +5559,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 then: CommandThen::Return,
                 host: self.active_host.clone(),
                 sudo: None,
+                git: None,
             },
         });
     }
@@ -5466,6 +5594,7 @@ task needs to load it, or call it from inside run_script with `await tools.{name
                 then,
                 host: self.active_host.clone(),
                 sudo: None,
+                git: None,
             },
         });
     }
@@ -5586,6 +5715,50 @@ task needs to load it, or call it from inside run_script with `await tools.{name
         );
     }
 
+    /// Answer the git credentials prompt: run the command again with the credentials.
+    pub fn submit_git_auth(
+        &mut self,
+        username: &str,
+        password: &str,
+        session: Session<'_, '_>,
+    ) {
+        let Some(Phase::GitAuth { call, command, .. }) = self.phase.take() else {
+            return;
+        };
+        let turn = self.turn_for(&call);
+        if self.waiting_on(&call)
+            && let Some(run) = self.script.as_mut()
+        {
+            if let Some(since) = run.since.take() {
+                run.deadline += since.elapsed();
+            }
+            run.since = Some(std::time::Instant::now());
+        }
+        let (username, password) = (username.trim().to_owned(), password.to_owned());
+        let host = self.running_host(&call);
+        self.with_host(host, session, |agent, session| {
+            agent.exec_git_command(
+                call, command, &username, &password, turn, session,
+            )
+        });
+    }
+
+    /// Refuse the git credentials prompt; the model is told the command did not run.
+    pub fn cancel_git_auth(&mut self, session: Session<'_, '_>) {
+        let Some(Phase::GitAuth { call, command, .. }) = self.phase.take() else {
+            return;
+        };
+        let turn = self.turn_for(&call);
+        self.settle(
+            call,
+            turn,
+            format!("$ {command}"),
+            "Git authentication was cancelled, so the command did not complete.".to_owned(),
+            true,
+            session,
+        );
+    }
+
     /// Allow future Ask decisions for the rest of this session, then run this command.
     pub fn approve_everything(&mut self, session: Session<'_, '_>) {
         let Some(Phase::Approving { call, command, .. }) = self.phase.take() else {
@@ -5680,7 +5853,10 @@ task needs to load it, or call it from inside run_script with `await tools.{name
             | Phase::Extending { call, turn, .. }
             | Phase::Connect { call, turn, .. }
             | Phase::Remote { call, turn, .. } => self.abandon_tool(call, turn),
-            Phase::Approving { call, .. } | Phase::Asking { call, .. } | Phase::Sudo { call, .. } => {
+            Phase::Approving { call, .. }
+            | Phase::Asking { call, .. }
+            | Phase::Sudo { call, .. }
+            | Phase::GitAuth { call, .. } => {
                 let turn = self.turn_for(&call);
                 self.abandon_tool(call, turn);
             }
@@ -6374,12 +6550,84 @@ pub fn wrap_command_in(cwd: &str, prefix: &str, command: &str) -> String {
     lines.join("\n")
 }
 
+/// Wrap a git command so it fails instead of waiting on a terminal prompt the agent cannot
+/// answer.
+pub fn wrap_command_with_git_in(cwd: &str, prefix: &str, command: &str) -> String {
+    let prefix = if prefix.is_empty() {
+        GIT_PROMPT_DISABLED.to_owned()
+    } else {
+        format!("{prefix}\n{GIT_PROMPT_DISABLED}")
+    };
+    wrap_command_in(cwd, &prefix, command)
+}
+
+/// Wrap a git command so it authenticates with the username and password read from stdin.
+///
+/// The credentials never reach the command line: two shell reads take them from stdin into
+/// exported variables, and a throwaway askpass helper prints the one git asks for.
+pub fn wrap_command_with_git_auth_in(cwd: &str, prefix: &str, command: &str) -> String {
+    let status = "__WASSH_STATUS";
+    let pwd = "__WASSH_PWD";
+    let mut lines: Vec<String> = Vec::new();
+    if !cwd.is_empty() {
+        lines.push(format!("cd {} >/dev/null 2>&1 || true", shell_quote(cwd)));
+    }
+    if !prefix.is_empty() {
+        lines.push(prefix.to_owned());
+    }
+    lines.extend([
+        "IFS= read -r __wassh_git_user || true".to_owned(),
+        "IFS= read -r __wassh_git_pass || true".to_owned(),
+        "WASSH_GIT_USERNAME=\"$__wassh_git_user\"".to_owned(),
+        "WASSH_GIT_PASSWORD=\"$__wassh_git_pass\"".to_owned(),
+        "export WASSH_GIT_USERNAME WASSH_GIT_PASSWORD".to_owned(),
+        "unset __wassh_git_user __wassh_git_pass".to_owned(),
+        "__wassh_git_askpass=\"${TMPDIR:-/tmp}/wassh-git-askpass-$$.sh\"".to_owned(),
+        "cat > \"$__wassh_git_askpass\" <<'__WASSH_GIT_ASKPASS__'".to_owned(),
+        "#!/bin/sh".to_owned(),
+        "case \"$1\" in".to_owned(),
+        "  *[Uu]sername*) printf '%s\\n' \"$WASSH_GIT_USERNAME\" ;;".to_owned(),
+        "  *) printf '%s\\n' \"$WASSH_GIT_PASSWORD\" ;;".to_owned(),
+        "esac".to_owned(),
+        "__WASSH_GIT_ASKPASS__".to_owned(),
+        "chmod 700 \"$__wassh_git_askpass\" 2>/dev/null || true".to_owned(),
+        "export GIT_ASKPASS=\"$__wassh_git_askpass\" GIT_TERMINAL_PROMPT=0".to_owned(),
+        command.to_owned(),
+        "__wassh_status=$?".to_owned(),
+        "rm -f \"$__wassh_git_askpass\"".to_owned(),
+        "unset GIT_ASKPASS WASSH_GIT_USERNAME WASSH_GIT_PASSWORD".to_owned(),
+        format!(r#"printf '\n{status}:%s__\n' "$__wassh_status""#),
+        format!(r#"printf '{pwd}:%s__\n' "$(pwd 2>/dev/null)""#),
+    ]);
+    lines.join("\n")
+}
+
 /// Whether a command's output says it needed root.
 fn needs_sudo_help(output: &str) -> bool {
     let lower = output.to_lowercase();
     SUDO_DEMAND_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
+}
+
+/// Whether a git command's output says the server wanted a username and password.
+fn needs_git_auth(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    GIT_AUTH_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Whether a command line runs `git`.
+fn command_uses_git(command: &str) -> bool {
+    command
+        .split(|c: char| c.is_whitespace() || c == ';' || c == '|' || c == '&')
+        .any(|word| {
+            word.trim_matches(|c| c == '"' || c == '\'')
+                .rsplit('/')
+                .next()
+                == Some("git")
+        })
 }
 
 /// Whether a command line runs `sudo` at all.
@@ -7913,6 +8161,7 @@ mod tests {
                 then: CommandThen::Return,
                 host: Some("db-1".to_owned()),
                 sudo: None,
+                git: None,
             },
         });
         // A connection to another host, and everything that is not the shell, carries on.
@@ -10504,6 +10753,143 @@ Working directory is now /srv/app.
     }
 
     #[test]
+    fn a_git_command_that_needs_a_password_asks_for_credentials() {
+        let mut agent = Agent::new();
+        when_offered(&mut agent, TOOL_RUN_COMMAND);
+        agent.app_allow = vec!["git push*".to_owned()];
+        let mut fake = FakeSession::default();
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.begin_tool(
+                ApiToolCall {
+                    id: "c1".to_owned(),
+                    name: TOOL_RUN_COMMAND.to_owned(),
+                    arguments: r#"{"command":"git push origin main"}"#.to_owned(),
+                },
+                &mut session,
+            );
+        }
+        let sent = fake.commands.last().expect("the command ran").1.clone();
+        assert!(
+            sent.contains("export GIT_TERMINAL_PROMPT=0"),
+            "git must not wait on a terminal prompt: {sent}"
+        );
+        assert!(
+            !sent.contains("GIT_ASKPASS"),
+            "there are no credentials to offer yet: {sent}"
+        );
+
+        // The server wants a username and password, which git cannot ask for itself.
+        fake.answers.insert(
+            EXEC_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "__WASSH_STATUS:128__\n".to_owned(),
+                stderr: "fatal: could not read Username for 'https://git.example': terminal \
+                         prompts disabled\n"
+                    .to_owned(),
+                code: Some(128),
+            },
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            assert!(agent.poll(&mut session), "the auth failure must be noticed");
+        }
+        assert_eq!(
+            agent.git_auth_prompt(),
+            Some(("git push origin main", false)),
+            "the pane must ask for the git credentials"
+        );
+        assert!(!agent.needs_reply);
+
+        // The credentials go to stdin, never the command line. A refusal asks again.
+        fake.answers.insert(
+            EXEC_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "__WASSH_STATUS:128__\n".to_owned(),
+                stderr: "fatal: Authentication failed for 'https://git.example/repo.git/'\n"
+                    .to_owned(),
+                code: Some(128),
+            },
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.submit_git_auth("alice", "s3cret", &mut session);
+        }
+        let sent = fake.commands.last().expect("the retry ran").1.clone();
+        assert!(sent.contains("GIT_ASKPASS"), "{sent}");
+        assert!(sent.contains("GIT_TERMINAL_PROMPT=0"), "{sent}");
+        assert!(
+            !sent.contains("s3cret"),
+            "the password reached the command line: {sent}"
+        );
+        assert_eq!(
+            fake.stdin.last().map(String::as_str),
+            Some("alice\ns3cret")
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            assert!(agent.poll(&mut session), "the refusal must be noticed");
+        }
+        assert_eq!(
+            agent.git_auth_prompt(),
+            Some(("git push origin main", true)),
+            "a refused username or password asks again"
+        );
+
+        // The right credentials settle the call as usual.
+        fake.answers.insert(
+            EXEC_KEY.to_owned(),
+            crate::command::CommandOutput {
+                stdout: "To https://git.example/repo.git\n   1a2b3c..4d5e6f  main -> main\n\
+                         __WASSH_STATUS:0__\n"
+                    .to_owned(),
+                stderr: String::new(),
+                code: Some(0),
+            },
+        );
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.submit_git_auth("alice", "s3cret", &mut session);
+            assert!(agent.poll(&mut session));
+        }
+        assert!(agent.git_auth_prompt().is_none(), "the prompt must close");
+        match agent.turns.last() {
+            Some(Turn::Tool { output, failed, .. }) => {
+                assert!(!failed, "{output}");
+                assert!(output.contains("main -> main"), "{output}");
+            }
+            other => panic!("expected a settled tool turn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_git_authentication_fails_the_command_without_running_it() {
+        let mut agent = Agent::new();
+        agent.phase = Some(Phase::GitAuth {
+            call: ApiToolCall {
+                id: "c1".to_owned(),
+                name: TOOL_RUN_COMMAND.to_owned(),
+                arguments: r#"{"command":"git push"}"#.to_owned(),
+            },
+            command: "git push".to_owned(),
+            retry: false,
+        });
+        let mut fake = FakeSession::default();
+        {
+            let mut session: Option<&mut dyn SessionAccess> = Some(&mut fake);
+            agent.cancel_git_auth(&mut session);
+        }
+        assert!(agent.git_auth_prompt().is_none());
+        match agent.turns.last() {
+            Some(Turn::Tool { output, failed, .. }) => {
+                assert!(failed, "{output}");
+                assert!(output.contains("cancelled"), "{output}");
+            }
+            other => panic!("expected a tool turn, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_command_that_wanted_root_is_answered_with_the_run_sudo_hint() {
         let mut agent = Agent::new();
         agent.app_allow = vec!["du*".to_owned()];
@@ -10580,6 +10966,25 @@ Working directory is now /srv/app.
         assert!(wrapped.contains(SUDO_AUTH_FAILED_MARKER));
         // The password itself is never part of the command line.
         assert!(!wrapped.contains("hunter2"));
+    }
+
+    #[test]
+    fn a_git_command_reads_its_credentials_from_stdin() {
+        let wrapped = wrap_command_with_git_auth_in("/srv/app", "", "git push");
+        assert!(wrapped.contains("IFS= read -r __wassh_git_user"), "{wrapped}");
+        assert!(wrapped.contains("IFS= read -r __wassh_git_pass"), "{wrapped}");
+        assert!(wrapped.contains("GIT_ASKPASS="), "{wrapped}");
+        assert!(wrapped.contains("GIT_TERMINAL_PROMPT=0"), "{wrapped}");
+        assert!(wrapped.contains("rm -f \"$__wassh_git_askpass\""), "{wrapped}");
+        assert!(wrapped.contains("\ngit push\n"), "{wrapped}");
+        // A plain git command is only stopped from opening a terminal prompt.
+        let quiet = wrap_command_with_git_in("/srv/app", "export TMPDIR='/tmp/x'; ", "git push");
+        assert!(quiet.contains("export GIT_TERMINAL_PROMPT=0"), "{quiet}");
+        assert!(quiet.contains("export TMPDIR='/tmp/x';"), "{quiet}");
+        assert!(quiet.contains("\ngit push\n"), "{quiet}");
+        assert!(command_uses_git("cd repo && git push"));
+        assert!(command_uses_git("/usr/bin/git pull"));
+        assert!(!command_uses_git("echo hello"));
     }
 
     #[test]

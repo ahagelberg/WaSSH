@@ -4,6 +4,11 @@
 
 ### Added
 
+- The AI agent's git commands that need a username and password for their server ask for
+  them in a prompt card and retry with the credentials, so pushes and pulls can
+  authenticate without a terminal.
+- Files dropped on the AI agent pane are attached to the next prompt, like files picked
+  with the attach button.
 - Tabs on the same host keep independent AI panels: two tabs can have different chats open
   while their chat list and the chats themselves stay shared.
 - Start multiple AI chats on the same host from one pane. Each chat uses its own terminal
