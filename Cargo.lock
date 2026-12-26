@@ -5978,7 +5978,7 @@ dependencies = [
 
 [[package]]
 name = "wassh"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "eframe",
  "egui",
@@ -6000,7 +6000,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-core"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "serde",
  "serde_json",
@@ -6008,7 +6008,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-mount"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "wassh-ssh",
  "windows-sys 0.61.2",
@@ -6016,11 +6016,11 @@ dependencies = [
 
 [[package]]
 name = "wassh-mqtt"
-version = "2.0.23"
+version = "2.0.24"
 
 [[package]]
 name = "wassh-plugins"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "base64 0.22.1",
  "egui",
@@ -6043,7 +6043,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-serial"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "anyhow",
  "serial2",
@@ -6052,7 +6052,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-ssh"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6069,7 +6069,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-store"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -6089,7 +6089,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-sys"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -6097,7 +6097,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-telnet"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "anyhow",
  "tokio",
@@ -6106,7 +6106,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-term"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -6119,7 +6119,7 @@ dependencies = [
 
 [[package]]
 name = "wassh-ui"
-version = "2.0.23"
+version = "2.0.24"
 dependencies = [
  "egui",
  "wassh-core",

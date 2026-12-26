@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.0.24] - 2026-12-26
+
 ### Added
 
 - The AI agent's git commands that need a username and password for their server ask for
